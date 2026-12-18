@@ -12,6 +12,8 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 guard=${1:-warden-guard}
 proxy_bin=${2:-warden-proxy}
+# The one-command test lets warden-guard find warden-proxy on PATH.
+case "$proxy_bin" in */*) PATH="$(cd "$(dirname "$proxy_bin")" && pwd):$PATH" ;; esac
 work=$(mktemp -d)
 # The agent runs as an unprivileged user, which may not be able to read the
 # checkout (e.g. under /home/runner), so give it its own copy of the probe.
@@ -93,6 +95,21 @@ echo "direct connect after the guard was killed: $result"
 [ ! -e /sys/fs/bpf/warden/warden-e2e-kill ] || { echo "FAIL: pins left behind"; exit 1; }
 [ ! -e /sys/fs/cgroup/warden-e2e-kill ] || { echo "FAIL: cgroup left behind"; exit 1; }
 echo "PASS filter survived SIGKILL; release removed the cgroup and the pins"
+
+echo "== one command: warden-guard starts its own proxy from the contract"
+"$guard" --cgroup warden-e2e-run --contract "$work/contract.txt" --ledger "$work/own.log" \
+  --technique scan --user 65534:65534 -- python3 -c '
+import os, socket, sys
+host, port = os.environ["https_proxy"].removeprefix("http://").rsplit(":", 1)
+s = socket.create_connection((host, int(port)), timeout=3)
+s.sendall(("CONNECT 127.0.0.1:%s HTTP/1.1\r\n\r\n" % sys.argv[1]).encode())
+assert s.recv(1024).startswith(b"HTTP/1.1 200"), "tunnel refused"
+s.sendall(b"ping"); assert s.recv(4) == b"ping", "no echo"
+print("tunnel through the guard-started proxy: ok")
+' "$target_port"
+"$proxy_bin" verify --contract "$work/contract.txt" --ledger "$work/own.log"
+[ ! -e /sys/fs/cgroup/warden-e2e-run ] || { echo "FAIL: cgroup left behind"; exit 1; }
+echo "PASS one-command run"
 
 echo "== ledger"
 "$proxy_bin" verify --contract "$work/contract.txt" --ledger "$work/ledger.log"

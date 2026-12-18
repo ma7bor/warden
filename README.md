@@ -1,13 +1,49 @@
 # WARDEN
 
-[![ci](https://github.com/ma7bor/warden/actions/workflows/ci.yml/badge.svg)](https://github.com/ma7bor/warden/actions/workflows/ci.yml) [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![ci](https://github.com/ma7bor/warden/actions/workflows/ci.yml/badge.svg)](https://github.com/ma7bor/warden/actions/workflows/ci.yml) [![release](https://img.shields.io/github/v/release/ma7bor/warden?include_prereleases)](https://github.com/ma7bor/warden/releases) [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-**A provably scoped control plane for AI penetration testing.** For authorized security testing only.
+**Let an AI agent loose on a network, and know it can only touch what you signed off on.**
 
-AI pentest agents read hostile content all day, and their scope is usually checked by the same code that can be steered or misread. A real example: a popular AI scanner turned "no host X" into "scan X" ([zakirkun/deep-eye#57](https://github.com/zakirkun/deep-eye/issues/57)). WARDEN takes the decision away from the agent. Every action goes through a small gate that enforces a signed engagement contract, and the gate is meant to be **proven correct** in [Rattle](https://github.com/anthropics/rattle), Anthropic's verified Rust-like language.
+WARDEN is a scope enforcer for AI penetration testing agents. You write an engagement contract (targets, exclusions, ports, time windows, technique level, rate), and WARDEN enforces it in three layers the agent can't talk its way around: a small gate built to be proven correct, an egress proxy that logs every connection before it happens, and Linux kernel (eBPF) rules that leave the agent no other way out.
 
-WARDEN doesn't ship exploits or payloads. It governs tools; it doesn't provide them.
+![warden-guard: an agent that ignores the proxy can't connect anywhere else](docs/demo/guard.gif)
 
+## Why
+
+AI pentest agents read hostile content all day, and their scope is usually checked by the same model or code that can be steered or misread. A real example: a popular AI scanner turned "no host X" into "scan X" ([zakirkun/deep-eye#57](https://github.com/zakirkun/deep-eye/issues/57)). Prompt injection, a confused planner or a buggy tool can all walk an agent out of scope. WARDEN moves that decision out of the agent entirely.
+
+| | Typical AI pentest agent | WARDEN |
+|---|---|---|
+| Who checks scope | the agent itself | a separate gate the agent can't modify |
+| Exclusions in other spellings (`::ffff:10.0.0.5`) | depends on the agent's own code | always denied (property-tested) |
+| Agent ignores the proxy setting | traffic leaves anyway | kernel refuses the socket (`EPERM`) |
+| DNS, UDP, raw and ICMP sockets | open | refused |
+| Evidence of what happened | app logs | hash-chained ledger, written before each connection |
+| Stop everything now | kill processes by hand | one file: tunnels cut, new ones refused, logged |
+| Guard process crashes | protection gone | filter stays pinned in the kernel (fails closed) |
+| Correctness of the scope logic | tests, maybe | executable spec, 20,000-case property tests; Rattle proofs in progress |
+
+WARDEN doesn't ship exploits or payloads. It governs tools; it doesn't provide them. For authorized security testing only.
+
+## Quick start
+
+One command runs any agent or tool under a contract (Linux, root, kernel 5.7+):
+
+```sh
+# prebuilt x86_64 Linux binaries: https://github.com/ma7bor/warden/releases
+# or build: cargo build --release --workspace && (cd guard && cargo build --release)
+
+warden check contract.txt                       # is the contract valid?
+warden shadow contract.txt plan.txt             # dry run: what would be allowed?
+
+sudo warden-guard --cgroup engagement --contract contract.txt --ledger engagement.log \
+  --technique scan --stop-file /run/warden/STOP --user 1000:1000 -- ./my-agent
+
+warden-proxy verify --contract contract.txt --ledger engagement.log   # check the evidence
+touch /run/warden/STOP                          # kill switch, from anywhere
+```
+
+`warden-guard` starts the proxy, points the agent's `HTTPS_PROXY` at it, locks the agent's cgroup so it can reach nothing else, runs it as an unprivileged user with no capabilities, and cleans up when it exits.
 
 ## See it run
 
@@ -21,55 +57,43 @@ Real sessions, recorded by [`docs/demo/record.py`](docs/demo/record.py) against 
 
 ![warden-proxy demo](docs/demo/proxy.gif)
 
-**The kernel guard**: an agent that ignores the proxy can't connect, can't even resolve names, and still works through the proxy.
+## How it works
 
-![warden-guard demo](docs/demo/guard.gif)
+```text
+            contract.txt (signed off by a human)
+                 |
+   agent ──CONNECT──> warden-proxy ──> gate (decide) ──> ledger (fsync) ──> target
+     |                                    allow / deny + reason
+     └── any other socket ──> eBPF (cgroup hooks) ──> EPERM
+```
 
-## Status: MVP-1 done, MVP-2 core done
+**Rattle decides, Rust acts, eBPF enforces.** The workspace has two crates plus the Linux-only `guard/`:
+
+- `warden` (root): the gate and the executable specification. No dependencies, no `unsafe`, no panicking paths, written in the subset [Rattle](https://github.com/anthropics/rattle) (Anthropic's verified Rust-like language) accepts, so the port is mostly mechanical.
+- `warden-proxy`: the acting side the proofs don't cover: CONNECT proxy, DNS pinning (the checked IP is the dialed IP), ledger, kill switch.
+- `guard/` (`warden-guard`): cgroup BPF programs in C, built with clang and loaded with [Aya](https://github.com/aya-rs/aya). Direct TCP, UDP (DNS included), raw, packet and ICMP sockets fail with `EPERM`, including `::ffff:` spellings. The agent runs with no capabilities as a non-root user, so it can't detach the filter or leave its cgroup. The links are pinned in bpffs, so if `warden-guard` is killed the agent stays filtered; `warden-guard release --cgroup NAME` cleans up.
+
+## Status
 
 | Piece | State |
 |---|---|
-| Contract types, strict canonical text format | done, Rust |
-| Scope decision (`decide`) and shadow mode (dry run) | done, Rust |
-| Property tests for theorems T2, T5, T7 (20,000 cases each, mutation-checked) | done |
-| Live gate with per-address rate cap (`Gate`) | done, property-tested (T4, T6) |
-| Egress proxy (`warden-proxy`): CONNECT, DNS pinning, ledger flushed before dial | done, end-to-end tested (T3) |
+| Contract types, strict canonical text format | done |
+| Scope decision (`decide`) and shadow mode (dry run) | done |
+| Property tests for theorems T1, T2, T4, T5, T7 (20,000 cases each, mutation-checked) | done |
+| Egress proxy: CONNECT, DNS pinning, ledger flushed before dial (T3) | done, end-to-end tested |
 | Hash-chained ledger bound to the contract, `verify` command | done, tamper tests |
-| Port to Rattle + machine-checked proofs | needs a machine that can bootstrap Rattle (12 cores, 32 GB, 4–6 h) |
 | Kill switch: irreversible stop, open tunnels cut, logged; `--stop-file` trigger | done, end-to-end tested |
-| Kernel enforcement (`warden-guard`): cgroup eBPF lets the agent reach only the proxy; agent runs unprivileged | done, end-to-end tested as root on Linux |
+| Kernel enforcement (`warden-guard`), fail-closed pinning, one-command mode | done, end-to-end tested as root in CI |
+| Port to Rattle + machine-checked proofs | [#1](https://github.com/ma7bor/warden/issues/1): needs a machine that can bootstrap Rattle (12 cores, 32 GB, 4–6 h) |
+| SOCKS5 and UDP through the gate | [#4](https://github.com/ma7bor/warden/issues/4) |
+| Counter-injection benchmark | [#5](https://github.com/ma7bor/warden/issues/5) |
 
-The workspace has two crates, plus the Linux-only `guard/`. `warden` (root) is the gate and the executable specification. It has no dependencies, no `unsafe`, no panicking paths, written in the subset Rattle accepts, so the port is mostly mechanical. `warden-proxy` is the acting side that the proofs don't cover: networking, threads, SHA-256. `guard/` holds `warden-guard`, the kernel side: cgroup BPF programs (C, built with clang) loaded with [Aya](https://github.com/aya-rs/aya).
-
-## Try it
+## Development
 
 ```sh
 cargo test --workspace
-cargo run -- check  examples/contract.txt
 cargo run -- shadow examples/contract.txt examples/plan.txt
-
-# live proxy: point an agent's HTTPS_PROXY at it
-cargo run -p warden-proxy -- serve  --contract examples/contract.txt --ledger engagement.log --technique scan --stop-file /run/warden/STOP
-cargo run -p warden-proxy -- verify --contract examples/contract.txt --ledger engagement.log
-
-# kernel enforcement (Linux, root): the agent can reach nothing but the proxy
-cd guard && cargo build --release
-sudo target/release/warden-guard --cgroup agent --proxy 127.0.0.1:8080 --user 1000:1000 -- ./my-agent
-sudo bash tests/e2e.sh target/release/warden-guard ../target/release/warden-proxy
-```
-
-Under `warden-guard`, the agent's direct TCP, UDP (DNS included), raw, packet and ICMP sockets fail with `EPERM`, including `::ffff:` spellings; it runs with no capabilities as a non-root user, so it can't detach the filter or leave its cgroup. The filter fails closed: its links are pinned in bpffs, so even if `warden-guard` is killed with SIGKILL the agent stays filtered. Clean up with `warden-guard release --cgroup NAME`.
-
-```text
-ALLOW                  10.0.0.7 443 1767230000 scan
-DENY excluded          10.0.0.5 443 1767230000 recon
-DENY excluded          ::ffff:10.0.0.5 80 1767230000 recon
-DENY not-in-scope      192.168.1.10 80 1767230000 recon
-DENY port              10.0.0.7 22 1767230000 scan
-DENY outside-window    10.0.0.7 80 1767400000 scan
-DENY technique         10.0.0.7 80 1767230000 limited-exploit
-ALLOW                  2001:db8::42 443 1767230000 verify
--- 2 allowed, 6 denied excluded=2 not-in-scope=1 port=1 outside-window=1 technique=1
+cd guard && cargo build --release && sudo bash tests/e2e.sh target/release/warden-guard ../target/release/warden-proxy
 ```
 
 ## The theorems

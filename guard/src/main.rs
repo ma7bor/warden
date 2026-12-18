@@ -3,6 +3,8 @@
 //!
 //! ```text
 //! warden-guard --cgroup NAME --proxy ADDR --user UID:GID -- COMMAND [ARGS...]
+//! warden-guard --cgroup NAME --contract FILE --ledger FILE [--technique T]
+//!              [--stop-file PATH] --user UID:GID -- COMMAND [ARGS...]
 //! warden-guard release --cgroup NAME
 //! ```
 //!
@@ -18,7 +20,11 @@
 //! packet sockets the cgroup hooks never see (CAP_NET_RAW), or move itself
 //! to another cgroup. warden-guard refuses to start an agent as root.
 //!
-//! Run warden-proxy outside the cgroup: its own connections must not be
+//! With `--contract`, warden-guard starts warden-proxy itself (outside the
+//! cgroup, on a free local port), points the agent's HTTP(S)_PROXY at it and
+//! stops it afterwards: one command for a fully governed run.
+//!
+//! Otherwise run warden-proxy outside the cgroup: its own connections must not be
 //! filtered. Needs root (or CAP_BPF + CAP_NET_ADMIN and a delegated cgroup).
 //!
 //! Fail closed: the links are pinned under `/sys/fs/bpf/warden/NAME/`, so
@@ -28,8 +34,9 @@
 
 use std::fs::{self, File};
 use std::net::SocketAddr;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -57,18 +64,22 @@ fn main() -> ExitCode {
 
 struct Args {
     cgroup: String,
-    proxy: SocketAddr,
+    proxy: Option<SocketAddr>,
+    /// warden-proxy options (`--contract` and friends): start our own proxy.
+    serve: Vec<String>,
     user: (u32, u32),
     command: Vec<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
     const USAGE: &str =
-        "usage: warden-guard --cgroup NAME --proxy ADDR --user UID:GID -- COMMAND [ARGS...]";
+        "usage: warden-guard --cgroup NAME (--proxy ADDR | --contract FILE --ledger FILE \
+         [--technique T] [--stop-file PATH]) --user UID:GID -- COMMAND [ARGS...]";
     let args: Vec<String> = std::env::args().skip(1).collect();
     let split = args.iter().position(|a| a == "--").ok_or(USAGE)?;
     let (opts, command) = (&args[..split], args[split + 1..].to_vec());
     let (mut cgroup, mut proxy, mut user) = (None, None, None);
+    let mut serve = Vec::new();
     for pair in opts.chunks(2) {
         match pair {
             [k, v] if k == "--cgroup" => cgroup = Some(v.clone()),
@@ -84,10 +95,26 @@ fn parse_args() -> Result<Args, String> {
                     .and_then(|(u, g)| Some((u.parse().ok()?, g.parse().ok()?)));
                 user = Some(parsed.ok_or(format!("--user: expected UID:GID, got {v}"))?);
             }
+            [k, v]
+                if ["--contract", "--ledger", "--technique", "--stop-file"]
+                    .contains(&k.as_str()) =>
+            {
+                serve.extend([k.clone(), v.clone()])
+            }
             _ => return Err(USAGE.into()),
         }
     }
     let cgroup = cgroup.ok_or(USAGE)?;
+    let has = |flag: &str| serve.iter().any(|a| a == flag);
+    match (proxy.is_some(), has("--contract")) {
+        (true, false) if serve.is_empty() => {}
+        (false, true) if has("--ledger") => {}
+        _ => {
+            return Err(format!(
+                "give either --proxy, or --contract and --ledger\n{USAGE}"
+            ))
+        }
+    }
     let user: (u32, u32) = user.ok_or(USAGE)?;
     if user.0 == 0 || user.1 == 0 {
         return Err("--user: refusing to run the agent as root".into());
@@ -100,7 +127,8 @@ fn parse_args() -> Result<Args, String> {
     }
     Ok(Args {
         cgroup,
-        proxy: proxy.ok_or(USAGE)?,
+        proxy,
+        serve,
         user,
         command,
     })
@@ -190,6 +218,48 @@ fn release(name: &str) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// warden-proxy started by warden-guard; stopped when dropped.
+struct OwnProxy(Child);
+
+impl Drop for OwnProxy {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Start warden-proxy (next to this binary, else on PATH) on a free local port.
+fn start_proxy(serve: &[String]) -> Result<(OwnProxy, SocketAddr), String> {
+    // shortcut: the port could be taken between this probe and the proxy's bind; then startup fails cleanly below.
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .map_err(|e| format!("finding a free port: {e}"))?;
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("warden-proxy")))
+        .filter(|p| p.exists());
+    let bin = beside.unwrap_or_else(|| PathBuf::from("warden-proxy"));
+    let child = Command::new(&bin)
+        .arg("serve")
+        .args(serve)
+        .arg("--listen")
+        .arg(addr.to_string())
+        .stdin(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("starting {}: {e}", bin.display()))?;
+    let mut proxy = OwnProxy(child);
+    for _ in 0..100 {
+        if TcpStream::connect(addr).is_ok() {
+            return Ok((proxy, addr));
+        }
+        if let Ok(Some(status)) = proxy.0.try_wait() {
+            return Err(format!("warden-proxy exited: {status}"));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Err("warden-proxy did not start listening".into())
+}
+
 fn run() -> Result<ExitCode, String> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if let [cmd, flag, name] = argv.as_slice() {
@@ -198,6 +268,13 @@ fn run() -> Result<ExitCode, String> {
         }
     }
     let args = parse_args()?;
+    let (own_proxy, proxy) = match args.proxy {
+        Some(addr) => (None, addr),
+        None => {
+            let (child, addr) = start_proxy(&args.serve)?;
+            (Some(child), addr)
+        }
+    };
     let dir = cgroup_dir(&args.cgroup);
     let pins = pin_dir(&args.cgroup);
     ensure_bpffs()?;
@@ -217,8 +294,7 @@ fn run() -> Result<ExitCode, String> {
     {
         let map = bpf.map_mut("config").ok_or("no config map")?;
         let mut cfg: Array<_, [u32; 7]> = Array::try_from(map).map_err(|e| e.to_string())?;
-        cfg.set(0, &config(args.proxy), 0)
-            .map_err(|e| e.to_string())?;
+        cfg.set(0, &config(proxy), 0).map_err(|e| e.to_string())?;
     }
     let mut pinned: Vec<PinnedLink> = Vec::new();
     let pin = |link: FdLink, name: &str| {
@@ -261,14 +337,28 @@ fn run() -> Result<ExitCode, String> {
     eprintln!(
         "warden-guard: cgroup {} may connect only to {}",
         dir.display(),
-        args.proxy
+        proxy
     );
 
     // The child joins the cgroup itself, drops to the agent user with no
     // capabilities, then execs: no moment outside the cgroup or with privileges.
     let procs = dir.join("cgroup.procs");
     let (uid, gid) = args.user;
-    let status = Command::new("/bin/sh")
+    let mut agent = Command::new("/bin/sh");
+    if own_proxy.is_some() {
+        let url = format!("http://{proxy}");
+        for var in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+        ] {
+            agent.env(var, &url);
+        }
+        agent.env_remove("NO_PROXY").env_remove("no_proxy");
+    }
+    let status = agent
         .arg("-c")
         .arg("echo $$ > \"$0\" && exec \"$@\"")
         .arg(&procs)
@@ -291,6 +381,7 @@ fn run() -> Result<ExitCode, String> {
     remove_pins(&pins);
     drop(pinned); // last references: the programs detach
     drop(bpf);
+    drop(own_proxy);
     let _ = fs::remove_dir(&dir);
     Ok(ExitCode::from(
         status.code().unwrap_or(1).clamp(0, 255) as u8

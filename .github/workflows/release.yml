@@ -1,0 +1,35 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    # 22.04 for an older glibc, so the binaries run on more distributions.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y clang
+      - run: cargo test --workspace && cargo build --release --workspace
+      - run: cargo build --release
+        working-directory: guard
+      - name: end-to-end (root)
+        run: sudo bash guard/tests/e2e.sh "$PWD/guard/target/release/warden-guard" "$PWD/target/release/warden-proxy"
+      - name: package
+        run: |
+          name="warden-${GITHUB_REF_NAME}-x86_64-linux"
+          mkdir "$name"
+          cp target/release/warden target/release/warden-proxy guard/target/release/warden-guard "$name/"
+          cp README.md LICENSE "$name/"
+          cp -r examples "$name/"
+          tar czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" warden-*.tar.gz warden-*.tar.gz.sha256 --title "$GITHUB_REF_NAME" --generate-notes
