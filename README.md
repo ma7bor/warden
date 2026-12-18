@@ -19,7 +19,8 @@ WARDEN doesn't ship exploits or payloads. It governs tools; it doesn't provide t
 | Egress proxy (`warden-proxy`): CONNECT, DNS pinning, ledger flushed before dial | done, end-to-end tested (T3) |
 | Hash-chained ledger bound to the contract, `verify` command | done, tamper tests |
 | Port to Rattle + machine-checked proofs | needs a machine that can bootstrap Rattle (12 cores, 32 GB, 4–6 h) |
-| eBPF enforcement (no socket except to the proxy), kill switch | MVP-3 |
+| Kill switch: irreversible stop, open tunnels cut, logged; `--stop-file` trigger | done, end-to-end tested |
+| eBPF enforcement (no socket except to the proxy) | MVP-3, [#2](https://github.com/ma7bor/warden/issues/2) |
 
 The workspace has two crates. `warden` (root) is the gate and the executable specification. It has no dependencies, no `unsafe`, no panicking paths, written in the subset Rattle accepts, so the port is mostly mechanical. `warden-proxy` is the acting side that the proofs don't cover: networking, threads, SHA-256.
 
@@ -31,7 +32,7 @@ cargo run -- check  examples/contract.txt
 cargo run -- shadow examples/contract.txt examples/plan.txt
 
 # live proxy: point an agent's HTTPS_PROXY at it
-cargo run -p warden-proxy -- serve  --contract examples/contract.txt --ledger engagement.log --technique scan
+cargo run -p warden-proxy -- serve  --contract examples/contract.txt --ledger engagement.log --technique scan --stop-file /run/warden/STOP
 cargo run -p warden-proxy -- verify --contract examples/contract.txt --ledger engagement.log
 ```
 

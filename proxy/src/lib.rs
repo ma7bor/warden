@@ -15,8 +15,10 @@
 
 pub mod ledger;
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -36,20 +38,86 @@ pub fn system_clock() -> Clock {
     })
 }
 
+/// Open tunnels, so the kill switch can cut them.
+#[derive(Default)]
+struct Tunnels {
+    next: u64,
+    open: HashMap<u64, (TcpStream, TcpStream)>,
+}
+
 #[derive(Clone)]
 pub struct Proxy {
-    pub gate: Arc<Mutex<Gate>>,
-    pub ledger: Arc<Mutex<Ledger>>,
+    gate: Arc<Mutex<Gate>>,
+    ledger: Arc<Mutex<Ledger>>,
     /// Technique class of all traffic through this proxy instance; run one
     /// proxy per class to separate, say, scanning from verification.
-    pub technique: Technique,
-    pub clock: Clock,
+    technique: Technique,
+    clock: Clock,
+    tunnels: Arc<Mutex<Tunnels>>,
 }
 
 const MAX_HEAD: usize = 8192;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How often the stop file is checked; open tunnels are cut within about this long.
+pub const STOP_POLL: Duration = Duration::from_millis(200);
+
 impl Proxy {
+    pub fn new(gate: Gate, ledger: Ledger, technique: Technique, clock: Clock) -> Proxy {
+        Proxy {
+            gate: Arc::new(Mutex::new(gate)),
+            ledger: Arc::new(Mutex::new(ledger)),
+            technique,
+            clock,
+            tunnels: Arc::new(Mutex::new(Tunnels::default())),
+        }
+    }
+
+    /// Kill switch. Every new request is denied from now on, the stop is
+    /// logged, and every open tunnel is cut. It can't be undone: resuming
+    /// needs a new contract and a new proxy.
+    pub fn stop(&self, by: &str) {
+        let first = {
+            let mut gate = lock(&self.gate);
+            let first = !gate.is_stopped();
+            gate.stop();
+            first
+        };
+        if first {
+            let _ = lock(&self.ledger).append(&Entry {
+                time: (self.clock)(),
+                verdict: "stop",
+                target: SocketAddr::from(([0, 0, 0, 0], 0)),
+                technique: self.technique.name(),
+                host: by,
+            });
+        }
+        // The gate is already stopped, so no tunnel can register after this.
+        for (_, (client, upstream)) in lock(&self.tunnels).open.drain() {
+            let _ = client.shutdown(Shutdown::Both);
+            let _ = upstream.shutdown(Shutdown::Both);
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        lock(&self.gate).is_stopped()
+    }
+
+    /// Stop as soon as `path` exists. The file should live where the
+    /// client or operator controls it and the agent's sandbox can't reach it.
+    pub fn watch_stop_file(&self, path: PathBuf) {
+        let proxy = self.clone();
+        thread::spawn(move || {
+            while !proxy.is_stopped() {
+                if path.exists() {
+                    proxy.stop("stop-file");
+                    return;
+                }
+                thread::sleep(STOP_POLL);
+            }
+        });
+    }
+
     /// Accept connections forever, one thread per connection.
     pub fn serve(self, listener: TcpListener) {
         for stream in listener.incoming().flatten() {
@@ -102,9 +170,28 @@ impl Proxy {
             Ok(s) => s,
             Err(_) => return reply(&mut client, "502 Bad Gateway", Some("dial-failed")),
         };
+        // Register under the tunnels lock and recheck the gate there, so a
+        // stop that raced with this dial still cuts it.
+        let id = {
+            let mut tunnels = lock(&self.tunnels);
+            if lock(&self.gate).is_stopped() {
+                drop(tunnels);
+                let _ = upstream.shutdown(Shutdown::Both);
+                return reply(&mut client, "403 Forbidden", Some("stopped"));
+            }
+            let id = tunnels.next;
+            tunnels.next += 1;
+            tunnels
+                .open
+                .insert(id, (client.try_clone()?, upstream.try_clone()?));
+            id
+        };
         client.set_read_timeout(None)?;
-        client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
-        pipe(client, upstream)
+        let result = client
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .and_then(|_| pipe(client, upstream));
+        lock(&self.tunnels).open.remove(&id);
+        result
     }
 }
 

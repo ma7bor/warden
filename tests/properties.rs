@@ -369,3 +369,34 @@ fn gate_rejects_invalid_contract() {
     c.rate_per_sec = 0;
     assert_eq!(Gate::new(c).err(), Some(ContractError::ZeroRate));
 }
+
+/// Kill switch: after `stop`, every request is denied, whatever it is.
+#[test]
+fn stopped_gate_denies_everything() {
+    let mut rng = Rng(99);
+    for _ in 0..200 {
+        let c = contract(&mut rng);
+        let mut gate = Gate::new(c.clone()).unwrap();
+        let w = c.windows[0];
+        let allowed = Request {
+            ip: c.targets[0].addr(),
+            port: c.ports[0].first,
+            time: w.start,
+            technique: Technique::Recon,
+        };
+        let before = gate.check(&allowed);
+        gate.stop();
+        assert!(gate.is_stopped());
+        assert_eq!(
+            gate.check(&allowed),
+            Decision::Deny(DenyReason::Stopped),
+            "was {before:?}"
+        );
+        for _ in 0..50 {
+            assert_eq!(
+                gate.check(&request(&mut rng)),
+                Decision::Deny(DenyReason::Stopped)
+            );
+        }
+    }
+}

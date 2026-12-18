@@ -1,17 +1,16 @@
-//! warden-proxy serve  --contract <file> --ledger <file> [--listen 127.0.0.1:8080] [--technique scan]
+//! warden-proxy serve  --contract <file> --ledger <file> [--listen 127.0.0.1:8080] [--technique scan] [--stop-file <path>]
 //! warden-proxy verify --contract <file> --ledger <file>
 
 use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
 
 use warden::{parse, Gate, Technique};
 use warden_proxy::ledger::{verify_text, Ledger};
 use warden_proxy::{system_clock, Proxy};
 
-const USAGE: &str = "usage: warden-proxy serve --contract FILE --ledger FILE [--listen ADDR] [--technique CLASS]\n       warden-proxy verify --contract FILE --ledger FILE";
+const USAGE: &str = "usage: warden-proxy serve --contract FILE --ledger FILE [--listen ADDR] [--technique CLASS] [--stop-file PATH]\n       warden-proxy verify --contract FILE --ledger FILE";
 
 fn main() -> ExitCode {
     match run() {
@@ -71,13 +70,12 @@ fn run() -> Result<(), String> {
                 "warden-proxy: {listen}, technique {}, ledger {ledger_path}",
                 technique.name()
             );
-            Proxy {
-                gate: Arc::new(Mutex::new(gate)),
-                ledger: Arc::new(Mutex::new(ledger)),
-                technique,
-                clock: system_clock(),
+            let proxy = Proxy::new(gate, ledger, technique, system_clock());
+            if let Some(stop) = opts.get("stop-file") {
+                eprintln!("warden-proxy: kill switch armed, stops when {stop} exists");
+                proxy.watch_stop_file(stop.into());
             }
-            .serve(listener);
+            proxy.serve(listener);
             Ok(())
         }
         _ => Err(USAGE.into()),
