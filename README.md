@@ -1,5 +1,7 @@
 # WARDEN
 
+[![ci](https://github.com/ma7bor/warden/actions/workflows/ci.yml/badge.svg)](https://github.com/ma7bor/warden/actions/workflows/ci.yml) [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+
 **A provably scoped control plane for AI penetration testing.** For authorized security testing only.
 
 AI pentest agents read hostile content all day, and their scope is usually checked by the same code that can be steered or misread. A real example: a popular AI scanner turned "no host X" into "scan X" ([zakirkun/deep-eye#57](https://github.com/zakirkun/deep-eye/issues/57)). WARDEN takes the decision away from the agent. Every action goes through a small gate that enforces a signed engagement contract, and the gate is meant to be **proven correct** in [Rattle](https://github.com/anthropics/rattle), Anthropic's verified Rust-like language.
