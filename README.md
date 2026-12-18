@@ -20,9 +20,9 @@ WARDEN doesn't ship exploits or payloads. It governs tools; it doesn't provide t
 | Hash-chained ledger bound to the contract, `verify` command | done, tamper tests |
 | Port to Rattle + machine-checked proofs | needs a machine that can bootstrap Rattle (12 cores, 32 GB, 4–6 h) |
 | Kill switch: irreversible stop, open tunnels cut, logged; `--stop-file` trigger | done, end-to-end tested |
-| eBPF enforcement (no socket except to the proxy) | MVP-3, [#2](https://github.com/ma7bor/warden/issues/2) |
+| Kernel enforcement (`warden-guard`): cgroup eBPF lets the agent reach only the proxy; agent runs unprivileged | done, end-to-end tested as root on Linux |
 
-The workspace has two crates. `warden` (root) is the gate and the executable specification. It has no dependencies, no `unsafe`, no panicking paths, written in the subset Rattle accepts, so the port is mostly mechanical. `warden-proxy` is the acting side that the proofs don't cover: networking, threads, SHA-256.
+The workspace has two crates, plus the Linux-only `guard/`. `warden` (root) is the gate and the executable specification. It has no dependencies, no `unsafe`, no panicking paths, written in the subset Rattle accepts, so the port is mostly mechanical. `warden-proxy` is the acting side that the proofs don't cover: networking, threads, SHA-256. `guard/` holds `warden-guard`, the kernel side: cgroup BPF programs (C, built with clang) loaded with [Aya](https://github.com/aya-rs/aya).
 
 ## Try it
 
@@ -34,7 +34,14 @@ cargo run -- shadow examples/contract.txt examples/plan.txt
 # live proxy: point an agent's HTTPS_PROXY at it
 cargo run -p warden-proxy -- serve  --contract examples/contract.txt --ledger engagement.log --technique scan --stop-file /run/warden/STOP
 cargo run -p warden-proxy -- verify --contract examples/contract.txt --ledger engagement.log
+
+# kernel enforcement (Linux, root): the agent can reach nothing but the proxy
+cd guard && cargo build --release
+sudo target/release/warden-guard --cgroup agent --proxy 127.0.0.1:8080 --user 1000:1000 -- ./my-agent
+sudo bash tests/e2e.sh target/release/warden-guard ../target/release/warden-proxy
 ```
+
+Under `warden-guard`, the agent's direct TCP, UDP (DNS included), raw, packet and ICMP sockets fail with `EPERM`, including `::ffff:` spellings; it runs with no capabilities as a non-root user, so it can't detach the filter or leave its cgroup. Known limit: the filter lives as long as `warden-guard`; killing the guard with SIGKILL leaves the agent unfiltered (pinning the links in bpffs is the planned fix).
 
 ```text
 ALLOW                  10.0.0.7 443 1767230000 scan

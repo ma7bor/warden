@@ -11,3 +11,22 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  guard:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: sudo apt-get update && sudo apt-get install -y clang
+      - name: build and lint
+        working-directory: guard
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          cargo build --release
+      - run: cargo build --release -p warden-proxy
+      - name: end-to-end (root)
+        run: sudo bash guard/tests/e2e.sh "$PWD/guard/target/release/warden-guard" "$PWD/target/release/warden-proxy"

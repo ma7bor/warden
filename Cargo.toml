@@ -11,3 +11,4 @@ rust-version = "1.75"
 
 [workspace]
 members = [".", "proxy"]
+exclude = ["guard"]
