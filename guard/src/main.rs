@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! warden-guard --cgroup NAME --proxy ADDR --user UID:GID -- COMMAND [ARGS...]
+//! warden-guard release --cgroup NAME
 //! ```
 //!
 //! Creates `/sys/fs/cgroup/NAME`, attaches the BPF programs from
@@ -20,10 +21,10 @@
 //! Run warden-proxy outside the cgroup: its own connections must not be
 //! filtered. Needs root (or CAP_BPF + CAP_NET_ADMIN and a delegated cgroup).
 //!
-//! Limitation: the programs stay attached only while warden-guard runs. On a
-//! normal exit it kills the cgroup first; if warden-guard itself is killed
-//! with SIGKILL, the agent keeps running unfiltered. Pinning the links in
-//! bpffs is the planned fix.
+//! Fail closed: the links are pinned under `/sys/fs/bpf/warden/NAME/`, so
+//! the filter stays attached even if warden-guard itself is killed. The agent
+//! then keeps running but still reaches only the proxy. `warden-guard release
+//! --cgroup NAME` kills what is left in the cgroup and removes the pins.
 
 use std::fs::{self, File};
 use std::net::SocketAddr;
@@ -33,6 +34,7 @@ use std::thread;
 use std::time::Duration;
 
 use aya::maps::Array;
+use aya::programs::links::{FdLink, PinnedLink};
 use aya::programs::{CgroupAttachMode, CgroupSock, CgroupSockAddr};
 use aya::{include_bytes_aligned, Ebpf};
 
@@ -90,11 +92,7 @@ fn parse_args() -> Result<Args, String> {
     if user.0 == 0 || user.1 == 0 {
         return Err("--user: refusing to run the agent as root".into());
     }
-    let name_ok = !cgroup.is_empty()
-        && cgroup
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    if !name_ok {
+    if !valid_name(&cgroup) {
         return Err("--cgroup: use letters, digits, '-' and '_' only".into());
     }
     if command.is_empty() {
@@ -133,9 +131,85 @@ fn config(proxy: SocketAddr) -> [u32; 7] {
     }
 }
 
+fn cgroup_dir(name: &str) -> PathBuf {
+    PathBuf::from("/sys/fs/cgroup").join(name)
+}
+
+fn pin_dir(name: &str) -> PathBuf {
+    PathBuf::from("/sys/fs/bpf/warden").join(name)
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Mount bpffs at /sys/fs/bpf if nothing is mounted there yet.
+fn ensure_bpffs() -> Result<(), String> {
+    let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    if mounts
+        .lines()
+        .any(|l| l.split(' ').nth(1) == Some("/sys/fs/bpf") && l.split(' ').nth(2) == Some("bpf"))
+    {
+        return Ok(());
+    }
+    let ok = Command::new("mount")
+        .args(["-t", "bpf", "bpf", "/sys/fs/bpf"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok {
+        Ok(())
+    } else {
+        Err("bpffs is not mounted at /sys/fs/bpf and mounting it failed".into())
+    }
+}
+
+/// Remove the pins: once no process holds the links, the programs detach.
+fn remove_pins(dir: &Path) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let _ = fs::remove_dir(dir);
+}
+
+/// `warden-guard release --cgroup NAME`: clean up after a guard that was killed.
+fn release(name: &str) -> Result<ExitCode, String> {
+    if !valid_name(name) {
+        return Err("--cgroup: use letters, digits, '-' and '_' only".into());
+    }
+    let dir = cgroup_dir(name);
+    kill_cgroup(&dir);
+    remove_pins(&pin_dir(name));
+    let _ = fs::remove_dir(&dir);
+    eprintln!("warden-guard: released {name}");
+    Ok(ExitCode::SUCCESS)
+}
+
 fn run() -> Result<ExitCode, String> {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let [cmd, flag, name] = argv.as_slice() {
+        if cmd == "release" && flag == "--cgroup" {
+            return release(name);
+        }
+    }
     let args = parse_args()?;
-    let dir = PathBuf::from("/sys/fs/cgroup").join(&args.cgroup);
+    let dir = cgroup_dir(&args.cgroup);
+    let pins = pin_dir(&args.cgroup);
+    ensure_bpffs()?;
+    if pins.exists() {
+        return Err(format!(
+            "{} exists: cgroup {} is already guarded (run `warden-guard release --cgroup {}`)",
+            pins.display(),
+            args.cgroup,
+            args.cgroup
+        ));
+    }
+    fs::create_dir_all(&pins).map_err(|e| format!("{}: {e}", pins.display()))?;
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let cgroup = File::open(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
 
@@ -146,6 +220,11 @@ fn run() -> Result<ExitCode, String> {
         cfg.set(0, &config(args.proxy), 0)
             .map_err(|e| e.to_string())?;
     }
+    let mut pinned: Vec<PinnedLink> = Vec::new();
+    let pin = |link: FdLink, name: &str| {
+        link.pin(pins.join(name))
+            .map_err(|e| format!("pinning {name}: {e}"))
+    };
     for name in SOCK_ADDR_PROGRAMS {
         let prog: &mut CgroupSockAddr = bpf
             .program_mut(name)
@@ -153,8 +232,15 @@ fn run() -> Result<ExitCode, String> {
             .try_into()
             .map_err(|e| format!("{name}: {e}"))?;
         prog.load().map_err(|e| format!("{name}: {e}"))?;
-        prog.attach(&cgroup, CgroupAttachMode::Single)
+        let id = prog
+            .attach(&cgroup, CgroupAttachMode::Single)
             .map_err(|e| format!("attaching {name}: {e}"))?;
+        let link: FdLink = prog
+            .take_link(id)
+            .map_err(|e| format!("{name}: {e}"))?
+            .try_into()
+            .map_err(|e| format!("{name}: {e}"))?;
+        pinned.push(pin(link, name)?);
     }
     let prog: &mut CgroupSock = bpf
         .program_mut("sock_create")
@@ -162,8 +248,15 @@ fn run() -> Result<ExitCode, String> {
         .try_into()
         .map_err(|e| format!("sock_create: {e}"))?;
     prog.load().map_err(|e| format!("sock_create: {e}"))?;
-    prog.attach(&cgroup, CgroupAttachMode::Single)
+    let id = prog
+        .attach(&cgroup, CgroupAttachMode::Single)
         .map_err(|e| format!("attaching sock_create: {e}"))?;
+    let link: FdLink = prog
+        .take_link(id)
+        .map_err(|e| format!("sock_create: {e}"))?
+        .try_into()
+        .map_err(|e| format!("sock_create: {e}"))?;
+    pinned.push(pin(link, "sock_create")?);
 
     eprintln!(
         "warden-guard: cgroup {} may connect only to {}",
@@ -195,7 +288,9 @@ fn run() -> Result<ExitCode, String> {
 
     kill_cgroup(&dir);
     report(&mut bpf);
-    drop(bpf); // detaches the programs
+    remove_pins(&pins);
+    drop(pinned); // last references: the programs detach
+    drop(bpf);
     let _ = fs::remove_dir(&dir);
     Ok(ExitCode::from(
         status.code().unwrap_or(1).clamp(0, 255) as u8

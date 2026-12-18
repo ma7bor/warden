@@ -61,6 +61,39 @@ echo "== guarded"
 "$guard" --cgroup warden-e2e --proxy "127.0.0.1:$proxy_port" --user 65534:65534 -- \
   python3 "$work/probe.py" guarded "$proxy_port" "$other_port" "$target_port"
 
+echo "== fail closed: SIGKILL the guard, the agent must stay filtered"
+mkdir -m 777 "$work/out"
+"$guard" --cgroup warden-e2e-kill --proxy "127.0.0.1:$proxy_port" --user 65534:65534 -- \
+  python3 -c '
+import os, socket, sys, time
+go, port, out = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+while not os.path.exists(go):
+    time.sleep(0.05)
+s = socket.socket()
+try:
+    s.connect(("127.0.0.1", port)); r = "allowed"
+except PermissionError:
+    r = "refused"
+except OSError as e:
+    r = "error:%d" % e.errno
+open(out, "w").write(r)
+time.sleep(60)
+' "$work/out/go" "$other_port" "$work/out/result" &
+guard_pid=$!
+for _ in $(seq 100); do [ -e /sys/fs/bpf/warden/warden-e2e-kill/sock_create ] && break; sleep 0.05; done
+sleep 0.3
+kill -9 "$guard_pid"
+wait "$guard_pid" 2>/dev/null || true
+touch "$work/out/go"
+for _ in $(seq 100); do [ -s "$work/out/result" ] && break; sleep 0.05; done
+result=$(cat "$work/out/result" 2>/dev/null || echo none)
+echo "direct connect after the guard was killed: $result"
+[ "$result" = refused ] || { echo "FAIL: the filter did not survive the guard"; exit 1; }
+"$guard" release --cgroup warden-e2e-kill
+[ ! -e /sys/fs/bpf/warden/warden-e2e-kill ] || { echo "FAIL: pins left behind"; exit 1; }
+[ ! -e /sys/fs/cgroup/warden-e2e-kill ] || { echo "FAIL: cgroup left behind"; exit 1; }
+echo "PASS filter survived SIGKILL; release removed the cgroup and the pins"
+
 echo "== ledger"
 "$proxy_bin" verify --contract "$work/contract.txt" --ledger "$work/ledger.log"
 grep -c " allow " "$work/ledger.log" | sed 's/^/allowed tunnels: /'
