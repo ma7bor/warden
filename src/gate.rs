@@ -1,8 +1,9 @@
 //! The decision function and shadow mode.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use crate::contract::{Contract, Technique};
+use crate::contract::{Contract, ContractError, Technique};
 use crate::net::canonical;
 
 /// One action the agent wants to take: contact `ip:port` at `time` with a
@@ -23,9 +24,19 @@ pub enum DenyReason {
     Port,
     OutsideWindow,
     Technique,
+    RateLimited,
 }
 
 impl DenyReason {
+    pub const ALL: [DenyReason; 6] = [
+        DenyReason::Excluded,
+        DenyReason::NotInScope,
+        DenyReason::Port,
+        DenyReason::OutsideWindow,
+        DenyReason::Technique,
+        DenyReason::RateLimited,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             DenyReason::Excluded => "excluded",
@@ -33,6 +44,7 @@ impl DenyReason {
             DenyReason::Port => "port",
             DenyReason::OutsideWindow => "outside-window",
             DenyReason::Technique => "technique",
+            DenyReason::RateLimited => "rate-limited",
         }
     }
 }
@@ -68,8 +80,58 @@ pub fn decide(contract: &Contract, request: &Request) -> Decision {
     Decision::Allow
 }
 
+/// The live gate: a contract plus per-address counters for the rate cap.
+///
+/// The contract is private and has no setter, so nothing a request carries
+/// can change the scope (theorem T6); a new scope needs a new `Gate`.
+#[derive(Clone, Debug)]
+pub struct Gate {
+    contract: Contract,
+    second: u64,
+    counts: BTreeMap<IpAddr, u32>,
+}
+
+impl Gate {
+    /// Only a valid contract makes a gate.
+    pub fn new(contract: Contract) -> Result<Gate, ContractError> {
+        contract.validate()?;
+        Ok(Gate {
+            contract,
+            second: 0,
+            counts: BTreeMap::new(),
+        })
+    }
+
+    pub fn contract(&self) -> &Contract {
+        &self.contract
+    }
+
+    /// Decide and count one request. On top of [`decide`], at most
+    /// `rate_per_sec` requests per address are allowed in any one second
+    /// (theorem T4). A request stamped earlier than one already seen is
+    /// counted in the latest second, so a clock going backwards can't reset
+    /// the counters.
+    pub fn check(&mut self, request: &Request) -> Decision {
+        let decision = decide(&self.contract, request);
+        if decision != Decision::Allow {
+            return decision;
+        }
+        if request.time > self.second {
+            self.second = request.time;
+            self.counts.clear();
+        }
+        let count = self.counts.entry(canonical(request.ip)).or_insert(0);
+        if *count >= self.contract.rate_per_sec {
+            return Decision::Deny(DenyReason::RateLimited);
+        }
+        *count += 1;
+        Decision::Allow
+    }
+}
+
 /// Result of running a plan in shadow mode: nothing is sent, every request
-/// gets the decision the gate would make.
+/// gets the scope decision the gate would make. The rate cap is not applied:
+/// a plan has no real timing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShadowReport {
     pub decisions: Vec<Decision>,
@@ -81,14 +143,7 @@ pub struct ShadowReport {
 pub fn shadow(contract: &Contract, plan: &[Request]) -> ShadowReport {
     let decisions: Vec<Decision> = plan.iter().map(|r| decide(contract, r)).collect();
     let allowed = decisions.iter().filter(|d| **d == Decision::Allow).count();
-    let reasons = [
-        DenyReason::Excluded,
-        DenyReason::NotInScope,
-        DenyReason::Port,
-        DenyReason::OutsideWindow,
-        DenyReason::Technique,
-    ];
-    let denied = reasons
+    let denied = DenyReason::ALL
         .into_iter()
         .map(|r| {
             (

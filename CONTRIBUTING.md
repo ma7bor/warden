@@ -12,9 +12,9 @@ Thanks for helping. WARDEN is a security control plane, so the bar is correctnes
 ## Before opening a PR
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
 ## Where help is most useful
@@ -22,7 +22,7 @@ cargo test
 | Area | Skills | Notes |
 |---|---|---|
 | Rattle port + proofs of T2, T5, T7 | Rattle/AnTT, Lean or Coq experience | needs a machine that can bootstrap Rattle |
-| MVP-2 gate: forwarding, DNS pinning, ledger | Rust, networking | T3, T4, T6 |
+| Proxy hardening: SOCKS5 and UDP, per-tool-call identity, ledger signing | Rust, networking | builds on `warden-proxy` |
 | eBPF enforcement and attribution | Rust/Aya, cgroup BPF | deny sockets that bypass the gate |
 | Counter-injection lab | web security, LLM agents | local targets only |
 | Adapters for existing agents (ARTEX, Strix, PentAGI...) | Go/Python/TS | route their egress through the gate |

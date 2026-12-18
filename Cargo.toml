@@ -8,3 +8,6 @@ rust-version = "1.75"
 
 # No dependencies on purpose: the gate is kept in a small Rust subset so it can be ported to Rattle.
 [dependencies]
+
+[workspace]
+members = [".", "proxy"]

@@ -6,24 +6,31 @@ AI pentest agents read hostile content all day, and their scope is usually check
 
 WARDEN doesn't ship exploits or payloads. It governs tools; it doesn't provide them.
 
-## Status: MVP-1 (reference model)
+## Status: MVP-1 done, MVP-2 core done
 
 | Piece | State |
 |---|---|
 | Contract types, strict canonical text format | done, Rust |
 | Scope decision (`decide`) and shadow mode (dry run) | done, Rust |
 | Property tests for theorems T2, T5, T7 (20,000 cases each, mutation-checked) | done |
-| Port to Rattle + machine-checked proofs | next: needs a machine that can bootstrap Rattle (12 cores, 32 GB, 4–6 h) |
-| Live gate, ledger, eBPF enforcement | MVP-2 / MVP-3 |
+| Live gate with per-address rate cap (`Gate`) | done, property-tested (T4, T6) |
+| Egress proxy (`warden-proxy`): CONNECT, DNS pinning, ledger flushed before dial | done, end-to-end tested (T3) |
+| Hash-chained ledger bound to the contract, `verify` command | done, tamper tests |
+| Port to Rattle + machine-checked proofs | needs a machine that can bootstrap Rattle (12 cores, 32 GB, 4–6 h) |
+| eBPF enforcement (no socket except to the proxy), kill switch | MVP-3 |
 
-The Rust code is the executable specification: no dependencies, no `unsafe`, no panicking paths, written in the subset Rattle accepts, so the port is mostly mechanical.
+The workspace has two crates. `warden` (root) is the gate and the executable specification. It has no dependencies, no `unsafe`, no panicking paths, written in the subset Rattle accepts, so the port is mostly mechanical. `warden-proxy` is the acting side that the proofs don't cover: networking, threads, SHA-256.
 
 ## Try it
 
 ```sh
-cargo test
+cargo test --workspace
 cargo run -- check  examples/contract.txt
 cargo run -- shadow examples/contract.txt examples/plan.txt
+
+# live proxy: point an agent's HTTPS_PROXY at it
+cargo run -p warden-proxy -- serve  --contract examples/contract.txt --ledger engagement.log --technique scan
+cargo run -p warden-proxy -- verify --contract examples/contract.txt --ledger engagement.log
 ```
 
 ```text
@@ -40,14 +47,14 @@ ALLOW                  2001:db8::42 443 1767230000 verify
 
 ## The theorems
 
-| # | Property | MVP-1 |
+| # | Property | Status |
 |---|---|---|
 | T1 | Every allowed request goes to an allowed address, port and time | tested (exact spec match) |
 | T2 | An excluded address is never allowed, even if it's also a target, in any spelling (`::ffff:10.0.0.5`) | tested |
-| T3 | Log before act | MVP-2 |
-| T4 | Per-target rate cap | MVP-2 |
+| T3 | Log before act: no flushed ledger entry, no connection | tested end to end |
+| T4 | At most `rate` requests per address per second; a clock going back doesn't reset it | tested (exact model) |
 | T5 | `parse(render(c)) == c`, and only canonical text parses: what humans sign is what's enforced | tested |
-| T6 | Nothing on the agent side can widen the scope | MVP-2 |
+| T6 | Nothing on the agent side can widen the scope | by construction: the gate's contract is private with no setter |
 | T7 | The gate never panics and always answers | tested |
 
 Denial of service can't be enabled: there's no technique class for it.
@@ -75,7 +82,7 @@ One spelling per contract: fixed line order, canonical addresses and numbers, no
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Good first areas: Rattle port and proofs, the MVP-2 gate, eBPF enforcement, and the counter-injection benchmark.
+See [CONTRIBUTING.md](CONTRIBUTING.md). Good first areas: Rattle port and proofs, proxy hardening, eBPF enforcement, and the counter-injection benchmark.
 
 ## License
 

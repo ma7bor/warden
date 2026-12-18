@@ -305,3 +305,67 @@ fn shadow_counts_add_up() {
     assert_eq!(report.allowed + denied, plan.len());
     assert_eq!(report.decisions.len(), plan.len());
 }
+
+/// T4: the live gate never allows more than `rate_per_sec` requests per
+/// address in one second, never allows what `decide` denies, and denies
+/// nothing else (an exact model of the counters). Time mostly moves forward
+/// but sometimes jumps back, which must not reset the counters.
+#[test]
+fn gate_enforces_rate_cap_exactly() {
+    use std::collections::BTreeMap;
+    let mut rng = Rng(0xdead_beef);
+    let mut rate_limited = 0;
+    for _ in 0..500 {
+        let mut c = contract(&mut rng);
+        c.rate_per_sec = 1 + rng.below(4) as u32;
+        let mut gate = Gate::new(c.clone()).unwrap();
+        let (mut now, mut latest) = (0u64, 0u64);
+        let mut counts: BTreeMap<(IpAddr, u64), u32> = BTreeMap::new();
+        for _ in 0..200 {
+            now = match rng.below(10) {
+                0 => now.saturating_sub(rng.below(5)),
+                1..=3 => now + 1,
+                _ => now,
+            };
+            let mut r = request(&mut rng);
+            let p = rng.pick(&c.ports);
+            r.port = p.first;
+            r.time = now;
+            let w = rng.pick(&c.windows);
+            if rng.below(2) == 0 {
+                r.time = w.start + rng.below(w.end - w.start);
+                now = r.time;
+            }
+            let got = gate.check(&r);
+            let scope = decide(&c, &r);
+            if scope != Decision::Allow {
+                assert_eq!(got, scope);
+                continue;
+            }
+            latest = latest.max(r.time);
+            let key = (warden_canonical(r.ip), latest);
+            let used = counts.entry(key).or_insert(0);
+            if *used < c.rate_per_sec {
+                assert_eq!(got, Decision::Allow, "{c:?} {r:?}");
+                *used += 1;
+            } else {
+                assert_eq!(got, Decision::Deny(DenyReason::RateLimited), "{c:?} {r:?}");
+                rate_limited += 1;
+            }
+            assert!(*used <= c.rate_per_sec, "T4 violated");
+        }
+    }
+    assert!(
+        rate_limited > 100,
+        "only {rate_limited} rate-limited; test too weak"
+    );
+}
+
+/// Only a valid contract makes a gate.
+#[test]
+fn gate_rejects_invalid_contract() {
+    let mut rng = Rng(5);
+    let mut c = contract(&mut rng);
+    c.rate_per_sec = 0;
+    assert_eq!(Gate::new(c).err(), Some(ContractError::ZeroRate));
+}

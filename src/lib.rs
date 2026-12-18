@@ -14,6 +14,6 @@ pub mod net;
 pub mod text;
 
 pub use contract::{Contract, ContractError, PortRange, Technique, Window};
-pub use gate::{decide, shadow, Decision, DenyReason, Request, ShadowReport};
+pub use gate::{decide, shadow, Decision, DenyReason, Gate, Request, ShadowReport};
 pub use net::Cidr;
 pub use text::{parse, render, ParseError};

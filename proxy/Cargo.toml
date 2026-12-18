@@ -1,0 +1,11 @@
+[package]
+name = "warden-proxy"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "WARDEN egress proxy: every connection goes through the scope gate and is logged before it is dialed"
+rust-version = "1.75"
+
+[dependencies]
+warden = { path = ".." }
+sha2 = "0.10"
