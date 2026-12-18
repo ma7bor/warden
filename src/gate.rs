@@ -25,16 +25,18 @@ pub enum DenyReason {
     OutsideWindow,
     Technique,
     RateLimited,
+    Stopped,
 }
 
 impl DenyReason {
-    pub const ALL: [DenyReason; 6] = [
+    pub const ALL: [DenyReason; 7] = [
         DenyReason::Excluded,
         DenyReason::NotInScope,
         DenyReason::Port,
         DenyReason::OutsideWindow,
         DenyReason::Technique,
         DenyReason::RateLimited,
+        DenyReason::Stopped,
     ];
 
     pub fn name(self) -> &'static str {
@@ -45,6 +47,7 @@ impl DenyReason {
             DenyReason::OutsideWindow => "outside-window",
             DenyReason::Technique => "technique",
             DenyReason::RateLimited => "rate-limited",
+            DenyReason::Stopped => "stopped",
         }
     }
 }
@@ -89,6 +92,7 @@ pub struct Gate {
     contract: Contract,
     second: u64,
     counts: BTreeMap<IpAddr, u32>,
+    stopped: bool,
 }
 
 impl Gate {
@@ -99,11 +103,22 @@ impl Gate {
             contract,
             second: 0,
             counts: BTreeMap::new(),
+            stopped: false,
         })
     }
 
     pub fn contract(&self) -> &Contract {
         &self.contract
+    }
+
+    /// Kill switch: from now on every request is denied. There is no way
+    /// back; resuming needs a new contract and a new gate.
+    pub fn stop(&mut self) {
+        self.stopped = true;
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
     }
 
     /// Decide and count one request. On top of [`decide`], at most
@@ -112,6 +127,9 @@ impl Gate {
     /// counted in the latest second, so a clock going backwards can't reset
     /// the counters.
     pub fn check(&mut self, request: &Request) -> Decision {
+        if self.stopped {
+            return Decision::Deny(DenyReason::Stopped);
+        }
         let decision = decide(&self.contract, request);
         if decision != Decision::Allow {
             return decision;
