@@ -29,4 +29,4 @@ jobs:
           cargo build --release
       - run: cargo build --release -p warden-proxy
       - name: end-to-end (root)
-        run: sudo guard/tests/e2e.sh "$PWD/guard/target/release/warden-guard" "$PWD/target/release/warden-proxy"
+        run: sudo bash guard/tests/e2e.sh "$PWD/guard/target/release/warden-guard" "$PWD/target/release/warden-proxy"

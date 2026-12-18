@@ -38,7 +38,7 @@ cargo run -p warden-proxy -- verify --contract examples/contract.txt --ledger en
 # kernel enforcement (Linux, root): the agent can reach nothing but the proxy
 cd guard && cargo build --release
 sudo target/release/warden-guard --cgroup agent --proxy 127.0.0.1:8080 --user 1000:1000 -- ./my-agent
-sudo tests/e2e.sh target/release/warden-guard ../target/release/warden-proxy
+sudo bash tests/e2e.sh target/release/warden-guard ../target/release/warden-proxy
 ```
 
 Under `warden-guard`, the agent's direct TCP, UDP (DNS included), raw, packet and ICMP sockets fail with `EPERM`, including `::ffff:` spellings; it runs with no capabilities as a non-root user, so it can't detach the filter or leave its cgroup. Known limit: the filter lives as long as `warden-guard`; killing the guard with SIGKILL leaves the agent unfiltered (pinning the links in bpffs is the planned fix).

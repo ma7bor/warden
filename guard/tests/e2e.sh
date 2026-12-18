@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end test of warden-guard with warden-proxy. Linux, run as root.
 #
-#   sudo guard/tests/e2e.sh [path/to/warden-guard] [path/to/warden-proxy]
+#   sudo bash guard/tests/e2e.sh [path/to/warden-guard] [path/to/warden-proxy]
 #
 # Starts an echo server (the "target") and warden-proxy outside the cgroup,
 # then runs tests/probe.py twice: once outside the cgroup (control: direct
@@ -13,6 +13,11 @@ here=$(cd "$(dirname "$0")" && pwd)
 guard=${1:-warden-guard}
 proxy_bin=${2:-warden-proxy}
 work=$(mktemp -d)
+# The agent runs as an unprivileged user, which may not be able to read the
+# checkout (e.g. under /home/runner), so give it its own copy of the probe.
+chmod 755 "$work"
+cp "$here/probe.py" "$work/probe.py"
+chmod 644 "$work/probe.py"
 trap 'kill $(jobs -p) 2>/dev/null || true; rm -rf "$work"' EXIT
 
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'; }
@@ -54,7 +59,7 @@ python3 "$here/probe.py" control "$proxy_port" "$other_port"
 
 echo "== guarded"
 "$guard" --cgroup warden-e2e --proxy "127.0.0.1:$proxy_port" --user 65534:65534 -- \
-  python3 "$here/probe.py" guarded "$proxy_port" "$other_port" "$target_port"
+  python3 "$work/probe.py" guarded "$proxy_port" "$other_port" "$target_port"
 
 echo "== ledger"
 "$proxy_bin" verify --contract "$work/contract.txt" --ledger "$work/ledger.log"
