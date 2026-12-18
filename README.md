@@ -8,6 +8,23 @@ AI pentest agents read hostile content all day, and their scope is usually check
 
 WARDEN doesn't ship exploits or payloads. It governs tools; it doesn't provide them.
 
+
+## See it run
+
+Real sessions, recorded by [`docs/demo/record.py`](docs/demo/record.py) against local lab targets only.
+
+**The gate**: a contract, and a dry run where every request is judged before anything is sent.
+
+![warden shadow run](docs/demo/gate.gif)
+
+**The proxy**: allowed traffic flows, exclusions and wrong ports are refused with a reason, one file stops everything, and the hash-chained ledger catches tampering.
+
+![warden-proxy demo](docs/demo/proxy.gif)
+
+**The kernel guard**: an agent that ignores the proxy can't connect, can't even resolve names, and still works through the proxy.
+
+![warden-guard demo](docs/demo/guard.gif)
+
 ## Status: MVP-1 done, MVP-2 core done
 
 | Piece | State |
@@ -41,7 +58,7 @@ sudo target/release/warden-guard --cgroup agent --proxy 127.0.0.1:8080 --user 10
 sudo bash tests/e2e.sh target/release/warden-guard ../target/release/warden-proxy
 ```
 
-Under `warden-guard`, the agent's direct TCP, UDP (DNS included), raw, packet and ICMP sockets fail with `EPERM`, including `::ffff:` spellings; it runs with no capabilities as a non-root user, so it can't detach the filter or leave its cgroup. Known limit: the filter lives as long as `warden-guard`; killing the guard with SIGKILL leaves the agent unfiltered (pinning the links in bpffs is the planned fix).
+Under `warden-guard`, the agent's direct TCP, UDP (DNS included), raw, packet and ICMP sockets fail with `EPERM`, including `::ffff:` spellings; it runs with no capabilities as a non-root user, so it can't detach the filter or leave its cgroup. The filter fails closed: its links are pinned in bpffs, so even if `warden-guard` is killed with SIGKILL the agent stays filtered. Clean up with `warden-guard release --cgroup NAME`.
 
 ```text
 ALLOW                  10.0.0.7 443 1767230000 scan

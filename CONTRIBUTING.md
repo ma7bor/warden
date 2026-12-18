@@ -23,7 +23,7 @@ cargo test --workspace
 |---|---|---|
 | Rattle port + proofs of T2, T5, T7 | Rattle/AnTT, Lean or Coq experience | needs a machine that can bootstrap Rattle |
 | Proxy hardening: SOCKS5 and UDP, per-tool-call identity, ledger signing | Rust, networking | builds on `warden-proxy` |
-| eBPF: pin links in bpffs, per-command attribution | Rust/Aya, C BPF | builds on `guard/`; run `guard/tests/e2e.sh` as root |
+| eBPF: per-command attribution of refusals | Rust/Aya, C BPF | builds on `guard/`; run `guard/tests/e2e.sh` as root |
 | Counter-injection lab | web security, LLM agents | local targets only |
 | Adapters for existing agents (ARTEX, Strix, PentAGI...) | Go/Python/TS | route their egress through the gate |
 
