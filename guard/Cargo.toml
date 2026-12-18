@@ -1,0 +1,13 @@
+[package]
+name = "warden-guard"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Kernel enforcement for WARDEN: an agent's cgroup may open sockets only to warden-proxy (Linux, eBPF)"
+publish = false
+
+[dependencies]
+aya = "0.16"
+
+# Linux-only crate with its own workspace, so the core and the proxy still build on any OS.
+[workspace]
