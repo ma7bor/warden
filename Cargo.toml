@@ -1,0 +1,10 @@
+[package]
+name = "warden"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Reference model of the WARDEN scope gate for AI penetration testing (to be ported to Rattle and proven)"
+rust-version = "1.75"
+
+# No dependencies on purpose: the gate is kept in a small Rust subset so it can be ported to Rattle.
+[dependencies]

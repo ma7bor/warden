@@ -1,0 +1,10 @@
+warden-contract 1
+id demo-lab
+target 10.0.0.0/24
+target 2001:db8::/64
+exclude 10.0.0.5/32
+port 80-80
+port 443-443
+window 1767225600-1767312000
+technique verify
+rate 10

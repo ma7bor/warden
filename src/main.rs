@@ -1,0 +1,94 @@
+//! `warden check <contract>`: validate and print the canonical contract.
+//! `warden shadow <contract> <plan>`: dry run a plan; nothing is sent.
+//!
+//! A plan has one request per line: `<ip> <port> <unix-time> <technique>`.
+
+use std::process::ExitCode;
+
+use warden::{parse, render, shadow, Decision, Request, Technique};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["check", contract] => check(contract),
+        ["shadow", contract, plan] => run_shadow(contract, plan),
+        _ => Err("usage: warden check <contract> | warden shadow <contract> <plan>".into()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("warden: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn load(path: &str) -> Result<warden::Contract, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    parse(&text).map_err(|e| format!("{path}: {e:?}"))
+}
+
+fn check(path: &str) -> Result<(), String> {
+    print!("{}", render(&load(path)?));
+    Ok(())
+}
+
+fn run_shadow(contract_path: &str, plan_path: &str) -> Result<(), String> {
+    let contract = load(contract_path)?;
+    let text = std::fs::read_to_string(plan_path).map_err(|e| format!("{plan_path}: {e}"))?;
+    let mut plan = Vec::new();
+    for (n, line) in text
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+    {
+        plan.push(request(line).ok_or_else(|| {
+            format!(
+                "{plan_path}:{}: expected <ip> <port> <time> <technique>",
+                n + 1
+            )
+        })?);
+    }
+    let report = shadow(&contract, &plan);
+    for (r, d) in plan.iter().zip(&report.decisions) {
+        let verdict = match d {
+            Decision::Allow => "ALLOW".to_string(),
+            Decision::Deny(reason) => format!("DENY {}", reason.name()),
+        };
+        println!(
+            "{verdict:<22} {} {} {} {}",
+            r.ip,
+            r.port,
+            r.time,
+            r.technique.name()
+        );
+    }
+    let denied: Vec<String> = report
+        .denied
+        .iter()
+        .map(|(r, n)| format!("{}={n}", r.name()))
+        .collect();
+    println!(
+        "-- {} allowed, {} denied {}",
+        report.allowed,
+        plan.len() - report.allowed,
+        denied.join(" ")
+    );
+    Ok(())
+}
+
+fn request(line: &str) -> Option<Request> {
+    let mut f = line.split_whitespace();
+    let r = Request {
+        ip: f.next()?.parse().ok()?,
+        port: f.next()?.parse().ok()?,
+        time: f.next()?.parse().ok()?,
+        technique: Technique::from_name(f.next()?)?,
+    };
+    f.next().is_none().then_some(r)
+}
