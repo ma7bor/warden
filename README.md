@@ -27,6 +27,8 @@ WARDEN doesn't ship exploits or payloads. It governs tools; it doesn't provide t
 
 ## Quick start
 
+Try it in a minute on a local lab (Linux or WSL, root): `sudo bash docs/demo/try.sh`.
+
 One command runs any agent or tool under a contract (Linux, root, kernel 5.7+):
 
 ```sh
