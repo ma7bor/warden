@@ -3,7 +3,7 @@
 #
 #   sudo bash docs/demo/try.sh
 #
-# Needs warden-guard and warden-proxy on PATH (or in target/release and
+# Needs warden-guard and warden-proxy on PATH (or beside docs/, or in target/release and
 # guard/target/release), plus python3 and curl. Starts a lab web server on
 # 127.0.0.1:9000, writes a contract that allows only it, then runs curl as
 # the "agent" under warden-guard: through the proxy it works, directly it
@@ -11,7 +11,7 @@
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
-PATH="$PATH:$repo/target/release:$repo/guard/target/release"
+PATH="$PATH:$repo:$repo/target/release:$repo/guard/target/release"  # release tarball, or a source build
 for bin in warden-guard warden-proxy python3 curl; do
   command -v "$bin" >/dev/null || { echo "missing: $bin"; exit 1; }
 done
@@ -42,8 +42,16 @@ run() {
 echo "== contract: only 127.0.0.0/8 port 9000, never 127.0.0.2"
 cat "$lab/contract.txt"
 
+echo
+echo "== client and tester each sign the exact text; the gate checks both"
+warden-proxy keygen --role client --out "$lab/client"
+warden-proxy keygen --role tester --out "$lab/tester"
+cat "$lab/client.pub" "$lab/tester.pub" > "$lab/signers"
+warden-proxy sign --contract "$lab/contract.txt" --key "$lab/client.key"
+warden-proxy sign --contract "$lab/contract.txt" --key "$lab/tester.key"
+
 guard=(warden-guard --cgroup try-warden --contract "$lab/contract.txt" --ledger "$lab/ledger.log"
-  --technique verify --user 65534:65534 --)
+  --signers "$lab/signers" --technique verify --user 65534:65534 --)
 
 echo
 echo "== the agent is curl; warden-guard gives it a proxy and nothing else"
@@ -61,3 +69,7 @@ echo
 echo "== the ledger: every decision, hash-chained, written before any connection"
 cat "$lab/ledger.log"
 run warden-proxy verify --contract "$lab/contract.txt" --ledger "$lab/ledger.log"
+
+echo
+echo "== coverage: what was tested, what was refused, what was never touched"
+warden-proxy report --contract "$lab/contract.txt" --ledger "$lab/ledger.log"

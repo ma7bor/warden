@@ -95,12 +95,22 @@ fn contract(rng: &mut Rng) -> Contract {
             }
         })
         .collect();
+    let blackouts = (0..n(rng, 0, 2))
+        .map(|_| {
+            let start = rng.below(150);
+            Window {
+                start,
+                end: start + 1 + rng.below(20),
+            }
+        })
+        .collect();
     let c = Contract {
         id: format!("eng-{}", rng.below(1000)),
         targets,
         exclusions,
         ports,
         windows,
+        blackouts,
         max_technique: rng.pick(&Technique::ALL),
         rate_per_sec: 1 + rng.below(100) as u32,
     };
@@ -145,6 +155,8 @@ fn decision_matches_specification() {
             Decision::Deny(DenyReason::Port)
         } else if !c.windows.iter().any(|w| w.contains(r.time)) {
             Decision::Deny(DenyReason::OutsideWindow)
+        } else if c.blackouts.iter().any(|w| w.contains(r.time)) {
+            Decision::Deny(DenyReason::Blackout)
         } else if r.technique > c.max_technique {
             Decision::Deny(DenyReason::Technique)
         } else {
@@ -245,6 +257,7 @@ fn decide_is_total_on_extremes() {
                 end: u64::MAX,
             },
         ],
+        blackouts: vec![Window { start: 7, end: 7 }],
         max_technique: Technique::LimitedExploit,
         rate_per_sec: 0,
     };
@@ -399,4 +412,76 @@ fn stopped_gate_denies_everything() {
             );
         }
     }
+}
+
+/// Scope changes: if `widenings` reports nothing, the new contract allows
+/// nothing the old one denied (sound), and an identical contract never widens.
+#[test]
+fn widenings_is_sound() {
+    let mut rng = Rng(0x5eed);
+    let (mut narrower, mut checked) = (0, 0);
+    for _ in 0..CASES / 10 {
+        let old = contract(&mut rng);
+        assert!(widenings(&old, &old).is_empty());
+        let new = if rng.below(2) == 0 {
+            contract(&mut rng)
+        } else {
+            // A narrowed copy, sometimes with one widening step.
+            let mut n = old.clone();
+            if n.targets.len() > 1 && rng.below(2) == 0 {
+                n.targets.pop();
+            }
+            if rng.below(2) == 0 {
+                n.exclusions.push(cidr(&mut rng));
+            }
+            if rng.below(2) == 0 {
+                n.blackouts.push(Window { start: 10, end: 30 });
+            }
+            match rng.below(8) {
+                0 => n.targets.push(cidr(&mut rng)),
+                1 => n.exclusions.clear(),
+                2 => n.ports.push(PortRange {
+                    first: 1,
+                    last: 65535,
+                }),
+                3 => n.blackouts.clear(),
+                4 => n.max_technique = Technique::LimitedExploit,
+                5 => n.windows.push(Window { start: 0, end: 200 }),
+                _ => {}
+            }
+            n
+        };
+        if !widenings(&old, &new).is_empty() {
+            continue;
+        }
+        narrower += 1;
+        for _ in 0..20 {
+            let mut r = request(&mut rng);
+            if rng.below(4) != 0 {
+                // Aim inside the new contract, at addresses either side cares about.
+                let blocks: Vec<Cidr> = old
+                    .exclusions
+                    .iter()
+                    .chain(&old.targets)
+                    .chain(&new.targets)
+                    .copied()
+                    .collect();
+                r.ip = rng.pick(&blocks).addr();
+                let p = rng.pick(&new.ports);
+                r.port = p.first + rng.below(u64::from(p.last - p.first) + 1) as u16;
+                let w = rng.pick(&new.windows);
+                r.time = w.start + rng.below(w.end - w.start);
+            }
+            checked += 1;
+            if decide(&new, &r) == Decision::Allow {
+                assert_eq!(decide(&old, &r), Decision::Allow, "{old:?}\n{new:?}\n{r:?}");
+            }
+        }
+    }
+    assert!(narrower > CASES / 100, "only {narrower} narrower contracts");
+    let mut faster = contract(&mut Rng(9));
+    let slower = faster.clone();
+    faster.rate_per_sec += 1;
+    assert_eq!(widenings(&slower, &faster), vec!["rate"]);
+    assert!(checked > 0);
 }

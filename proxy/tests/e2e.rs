@@ -357,3 +357,54 @@ impl Sink for MemorySink {
         Ok(())
     }
 }
+
+/// Target health watchdog: after three failed dials in a row the address is
+/// paused, logged once, and refused from then on without being dialed.
+#[test]
+fn unhealthy_target_is_paused() {
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let text = contract_text(port, 100);
+    let path = std::env::temp_dir().join(format!("warden-pause-{}.log", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let (proxy, _) = start_proxy(&text, Ledger::open(&path, &text).unwrap());
+    let target = format!("127.0.0.1:{port}");
+    for _ in 0..3 {
+        assert_eq!(connect(proxy, &target).0, "HTTP/1.1 502 Bad Gateway");
+    }
+    for _ in 0..2 {
+        assert_eq!(connect(proxy, &target).0, "HTTP/1.1 403 Forbidden");
+    }
+    let ledger = std::fs::read_to_string(&path).unwrap();
+    assert!(verify_text(&ledger, &text).is_ok());
+    assert_eq!(ledger.matches(" allow ").count(), 3);
+    assert_eq!(ledger.matches(" pause ").count(), 1);
+    assert_eq!(ledger.matches(" deny:paused ").count(), 2);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// With the watchdog off, failures are only failures.
+#[test]
+fn watchdog_can_be_turned_off() {
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let text = contract_text(port, 100);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let proxy = Proxy::new(
+        Gate::new(parse(&text).unwrap()).unwrap(),
+        Ledger::with_sink(Box::new(MemorySink), &text).unwrap(),
+        Technique::Scan,
+        Arc::new(|| NOW),
+    )
+    .pause_after(0);
+    thread::spawn(move || proxy.serve(listener));
+    for _ in 0..5 {
+        assert_eq!(
+            connect(proxy_port, &format!("127.0.0.1:{port}")).0,
+            "HTTP/1.1 502 Bad Gateway"
+        );
+    }
+}

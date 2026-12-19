@@ -1,11 +1,12 @@
 //! `warden check <contract>`: validate and print the canonical contract.
 //! `warden shadow <contract> <plan>`: dry run a plan; nothing is sent.
+//! `warden diff <old> <new>`: what changed, and whether the new scope is wider.
 //!
 //! A plan has one request per line: `<ip> <port> <unix-time> <technique>`.
 
 use std::process::ExitCode;
 
-use warden::{parse, render, shadow, Decision, Request, Technique};
+use warden::{parse, render, shadow, widenings, Decision, Request, Technique};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -17,7 +18,11 @@ fn main() -> ExitCode {
     {
         ["check", contract] => check(contract),
         ["shadow", contract, plan] => run_shadow(contract, plan),
-        _ => Err("usage: warden check <contract> | warden shadow <contract> <plan>".into()),
+        ["diff", old, new] => diff(old, new),
+        _ => Err(
+            "usage: warden check <contract> | warden shadow <contract> <plan> | warden diff <old> <new>"
+                .into(),
+        ),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -35,6 +40,33 @@ fn load(path: &str) -> Result<warden::Contract, String> {
 
 fn check(path: &str) -> Result<(), String> {
     print!("{}", render(&load(path)?));
+    Ok(())
+}
+
+/// Line diff of the canonical texts, then the widening verdict. Any change
+/// at all invalidates the old signatures, because they cover the exact text.
+fn diff(old_path: &str, new_path: &str) -> Result<(), String> {
+    let (old, new) = (load(old_path)?, load(new_path)?);
+    let (old_text, new_text) = (render(&old), render(&new));
+    let old_lines: Vec<&str> = old_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.lines().collect();
+    for l in old_lines.iter().filter(|l| !new_lines.contains(l)) {
+        println!("- {l}");
+    }
+    for l in new_lines.iter().filter(|l| !old_lines.contains(l)) {
+        println!("+ {l}");
+    }
+    let wider = widenings(&old, &new);
+    if old_text == new_text {
+        println!("-- identical");
+    } else if wider.is_empty() {
+        println!("-- changed, not wider; both parties must sign the new contract");
+    } else {
+        println!(
+            "-- WIDER ({}); both parties must sign the new contract",
+            wider.join(", ")
+        );
+    }
     Ok(())
 }
 

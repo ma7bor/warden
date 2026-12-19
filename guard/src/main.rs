@@ -3,8 +3,8 @@
 //!
 //! ```text
 //! warden-guard --cgroup NAME --proxy ADDR --user UID:GID -- COMMAND [ARGS...]
-//! warden-guard --cgroup NAME --contract FILE --ledger FILE [--technique T]
-//!              [--stop-file PATH] --user UID:GID -- COMMAND [ARGS...]
+//! warden-guard --cgroup NAME --contract FILE --ledger FILE [--signers FILE] [--technique T]
+//!              [--stop-file PATH] [--pause-after N] --user UID:GID -- COMMAND [ARGS...]
 //! warden-guard release --cgroup NAME
 //! ```
 //!
@@ -74,7 +74,8 @@ struct Args {
 fn parse_args() -> Result<Args, String> {
     const USAGE: &str =
         "usage: warden-guard --cgroup NAME (--proxy ADDR | --contract FILE --ledger FILE \
-         [--technique T] [--stop-file PATH]) --user UID:GID -- COMMAND [ARGS...]";
+         [--signers FILE] [--technique T] [--stop-file PATH] [--pause-after N]) \
+         --user UID:GID -- COMMAND [ARGS...]";
     let args: Vec<String> = std::env::args().skip(1).collect();
     let split = args.iter().position(|a| a == "--").ok_or(USAGE)?;
     let (opts, command) = (&args[..split], args[split + 1..].to_vec());
@@ -96,8 +97,15 @@ fn parse_args() -> Result<Args, String> {
                 user = Some(parsed.ok_or(format!("--user: expected UID:GID, got {v}"))?);
             }
             [k, v]
-                if ["--contract", "--ledger", "--technique", "--stop-file"]
-                    .contains(&k.as_str()) =>
+                if [
+                    "--contract",
+                    "--ledger",
+                    "--technique",
+                    "--stop-file",
+                    "--signers",
+                    "--pause-after",
+                ]
+                .contains(&k.as_str()) =>
             {
                 serve.extend([k.clone(), v.clone()])
             }

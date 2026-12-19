@@ -115,16 +115,16 @@ WARDEN is the control model for an AI pentest system, not an attack toolkit. Eve
 
 What we deliberately **don't** rebuild: ARTEX's agent loop, tool catalog, UI, reports. WARDEN is the control plane; the agent side can be ARTEX itself, deep-eye, or our own minimal planner.
 
-## 6.2 Status (2026-12-18)
+## 6.2 Status (2026-12-19)
 
 | Piece | State |
 |---|---|
 | ARTEX / deep-eye / Jina review | done; deep-eye scope bug filed (zakirkun/deep-eye#57); ARTEX #553 coordination comment posted |
 | WARDEN design (this file) | draft v1 |
-| Kestrel OS vision | in chat only, not saved |
-| Toolscope (eBPF) | existing prototype, separate repo |
-| Rattle toolchain | not built (needs WSL: repo can't be checked out on Windows; disk space unverified) |
-| Gate code, proofs, proxy, lab | **nothing written yet** |
+| Gate (executable spec), proxy, ledger, kill switch, eBPF guard | done, released as v0.1.0 |
+| Features 12, 13, 14, 18, 28 (signed contracts, scope diff, blackouts, health watchdog, coverage report) | done |
+| Rattle toolchain and proofs | not started: needs a machine that can bootstrap Rattle (issue #1) |
+| UDP through the gate, counter-injection benchmark | issues #4 and #5 |
 
 ## 7. Research questions (paper material)
 
