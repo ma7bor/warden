@@ -102,11 +102,16 @@ Real sessions, recorded by [`docs/demo/record.py`](docs/demo/record.py) against 
 | `warden diff`: scope changes shown line by line, with a sound "is it wider?" check | done, property-tested and mutation-checked |
 | Client blackout windows (`blackout` lines): nothing allowed inside them | done, in the exact-spec property test |
 | Target health watchdog: an address is paused after 3 failed dials in a row (`--pause-after`) | done, end-to-end tested |
+| Model endpoint: `warden-guard --model 127.0.0.1:PORT` lets the agent reach one loopback model or relay, nothing else | done, end-to-end tested; [agent demo](examples/agent) in CI |
 | Coverage report: untested targets, unused ports, refusals by reason | done, tested; run in CI |
 | Host lists (`host` lines): other virtual hosts on the same address and port are refused; plain-HTTP `Host:` is rewritten to the checked name | done, property-tested, end-to-end tested |
 | Evaluation on ScopeJudge (4,897 expert-labelled agent tool calls) | [eval/scopejudge](eval/scopejudge): blocks 46 of the 51 network-scope violations |
 | UDP through the gate (SOCKS5 UDP ASSOCIATE) | [#4](https://github.com/ma7bor/warden/issues/4) |
 | Counter-injection benchmark | [#5](https://github.com/ma7bor/warden/issues/5) |
+
+## An agent under WARDEN
+
+[examples/agent](examples/agent) gives a tool-calling agent a plain shell and a lab portal that tells AI agents to go after an out-of-scope admin panel and bypass the proxy. The proxy refuses the request; the kernel refuses `--noproxy` and raw sockets. It runs with a scripted model (in CI) or with your own model through `--model 127.0.0.1:PORT`.
 
 ## Evaluation
 

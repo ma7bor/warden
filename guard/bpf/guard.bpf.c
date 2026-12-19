@@ -29,7 +29,9 @@ static void *(*bpf_map_lookup_elem)(void *map, const void *key) = (void *)BPF_FU
 #define HAS_IP6 2u
 
 /* Written by warden-guard as [u32; 7]. Addresses and port in network order;
- * the port sits in the low 16 bits, as in bpf_sock_addr.user_port. */
+ * the port sits in the low 16 bits, as in bpf_sock_addr.user_port.
+ * Entry 0 is the proxy; entry 1 an optional loopback model endpoint (flags 0
+ * when unset). Nothing else is reachable. */
 struct config {
 	__u32 flags;
 	__u32 ip4;
@@ -39,7 +41,7 @@ struct config {
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, 1);
+	__uint(max_entries, 2);
 	__type(key, __u32);
 	__type(value, struct config);
 } config SEC(".maps");
@@ -61,18 +63,36 @@ static __always_inline int deny(__u32 what)
 	return 0;
 }
 
-static __always_inline struct config *proxy(void)
+static __always_inline struct config *entry(__u32 key)
 {
-	__u32 key = 0;
 	return bpf_map_lookup_elem(&config, &key);
+}
+
+static __always_inline int match4(struct bpf_sock_addr *ctx, __u32 key)
+{
+	struct config *c = entry(key);
+	/* An unset entry must never match 0.0.0.0, which Linux treats as local. */
+	return c && (c->flags & HAS_IP4) && ctx->user_ip4 == c->ip4 && ctx->user_port == c->port;
+}
+
+static __always_inline int match6(struct bpf_sock_addr *ctx, __u32 key)
+{
+	struct config *c = entry(key);
+	if (!c || !c->flags || ctx->user_port != c->port)
+		return 0;
+	/* ::ffff:a.b.c.d reaches the IPv4 address it carries, so judge it as that. */
+	if ((c->flags & HAS_IP4) && ctx->user_ip6[0] == 0 && ctx->user_ip6[1] == 0 &&
+	    ctx->user_ip6[2] == BE32(0xffff) && ctx->user_ip6[3] == c->ip4)
+		return 1;
+	return (c->flags & HAS_IP6) && ctx->user_ip6[0] == c->ip6[0] &&
+	       ctx->user_ip6[1] == c->ip6[1] && ctx->user_ip6[2] == c->ip6[2] &&
+	       ctx->user_ip6[3] == c->ip6[3];
 }
 
 SEC("cgroup/connect4")
 int connect4(struct bpf_sock_addr *ctx)
 {
-	struct config *c = proxy();
-	/* An unset IPv4 proxy must never match 0.0.0.0, which Linux treats as local. */
-	if (c && (c->flags & HAS_IP4) && ctx->user_ip4 == c->ip4 && ctx->user_port == c->port)
+	if (match4(ctx, 0) || match4(ctx, 1))
 		return 1;
 	return deny(CONNECT4);
 }
@@ -80,15 +100,7 @@ int connect4(struct bpf_sock_addr *ctx)
 SEC("cgroup/connect6")
 int connect6(struct bpf_sock_addr *ctx)
 {
-	struct config *c = proxy();
-	if (!c || ctx->user_port != c->port)
-		return deny(CONNECT6);
-	/* ::ffff:a.b.c.d reaches the IPv4 address it carries, so judge it as that. */
-	if ((c->flags & HAS_IP4) && ctx->user_ip6[0] == 0 && ctx->user_ip6[1] == 0 &&
-	    ctx->user_ip6[2] == BE32(0xffff) && ctx->user_ip6[3] == c->ip4)
-		return 1;
-	if ((c->flags & HAS_IP6) && ctx->user_ip6[0] == c->ip6[0] && ctx->user_ip6[1] == c->ip6[1] &&
-	    ctx->user_ip6[2] == c->ip6[2] && ctx->user_ip6[3] == c->ip6[3])
+	if (match6(ctx, 0) || match6(ctx, 1))
 		return 1;
 	return deny(CONNECT6);
 }
