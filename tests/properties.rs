@@ -104,9 +104,13 @@ fn contract(rng: &mut Rng) -> Contract {
             }
         })
         .collect();
+    let hosts = (0..n(rng, 0, 2))
+        .map(|_| rng.pick(&NAMES[1..]).unwrap().to_string())
+        .collect();
     let c = Contract {
         id: format!("eng-{}", rng.below(1000)),
         targets,
+        hosts,
         exclusions,
         ports,
         windows,
@@ -127,6 +131,9 @@ fn request(rng: &mut Rng) -> Request {
     }
 }
 
+/// Host names a request may carry; `None` is a request by address.
+const NAMES: [Option<&str>; 4] = [None, Some("a.test"), Some("b.test"), Some("portal.c.test")];
+
 const CASES: usize = 20_000;
 
 /// T2 plus exactness: the decision matches the specification, clause by clause.
@@ -145,12 +152,15 @@ fn decision_matches_specification() {
             let w = rng.pick(&c.windows);
             r.time = w.start + rng.below(w.end - w.start);
         }
+        let name = rng.pick(&NAMES);
         let excluded = c.exclusions.iter().any(|x| x.contains(r.ip));
         let in_scope = c.targets.iter().any(|x| x.contains(r.ip));
         let expected = if excluded {
             Decision::Deny(DenyReason::Excluded)
         } else if !in_scope {
             Decision::Deny(DenyReason::NotInScope)
+        } else if name.is_some_and(|n| !c.hosts.is_empty() && !c.hosts.iter().any(|h| h == n)) {
+            Decision::Deny(DenyReason::Host)
         } else if !c.ports.iter().any(|p| p.contains(r.port)) {
             Decision::Deny(DenyReason::Port)
         } else if !c.windows.iter().any(|w| w.contains(r.time)) {
@@ -162,8 +172,11 @@ fn decision_matches_specification() {
         } else {
             Decision::Allow
         };
-        let got = decide(&c, &r);
-        assert_eq!(got, expected, "{c:?} {r:?}");
+        let got = decide_named(&c, &r, name);
+        assert_eq!(got, expected, "{c:?} {r:?} {name:?}");
+        if name.is_none() {
+            assert_eq!(decide(&c, &r), got);
+        }
         if excluded {
             assert_ne!(got, Decision::Allow, "T2 violated: {c:?} {r:?}");
             excluded_targets += usize::from(in_scope);
@@ -239,6 +252,7 @@ fn decide_is_total_on_extremes() {
     let weird = Contract {
         id: String::new(),
         targets: vec![any4, any6],
+        hosts: vec!["Bad Name.".into()],
         exclusions: vec![],
         ports: vec![
             PortRange {
@@ -437,7 +451,7 @@ fn widenings_is_sound() {
             if rng.below(2) == 0 {
                 n.blackouts.push(Window { start: 10, end: 30 });
             }
-            match rng.below(8) {
+            match rng.below(10) {
                 0 => n.targets.push(cidr(&mut rng)),
                 1 => n.exclusions.clear(),
                 2 => n.ports.push(PortRange {
@@ -447,6 +461,8 @@ fn widenings_is_sound() {
                 3 => n.blackouts.clear(),
                 4 => n.max_technique = Technique::LimitedExploit,
                 5 => n.windows.push(Window { start: 0, end: 200 }),
+                6 => n.hosts.clear(),
+                7 => n.hosts.push("a.test".into()),
                 _ => {}
             }
             n
@@ -472,9 +488,14 @@ fn widenings_is_sound() {
                 let w = rng.pick(&new.windows);
                 r.time = w.start + rng.below(w.end - w.start);
             }
+            let name = rng.pick(&NAMES);
             checked += 1;
-            if decide(&new, &r) == Decision::Allow {
-                assert_eq!(decide(&old, &r), Decision::Allow, "{old:?}\n{new:?}\n{r:?}");
+            if decide_named(&new, &r, name) == Decision::Allow {
+                assert_eq!(
+                    decide_named(&old, &r, name),
+                    Decision::Allow,
+                    "{old:?}\n{new:?}\n{r:?} {name:?}"
+                );
             }
         }
     }

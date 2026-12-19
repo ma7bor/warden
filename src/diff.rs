@@ -16,6 +16,12 @@ pub fn widenings(old: &Contract, new: &Contract) -> Vec<&'static str> {
     {
         out.push("targets");
     }
+    // An empty host list allows every name; otherwise every new name must be old.
+    if !old.hosts.is_empty()
+        && (new.hosts.is_empty() || !new.hosts.iter().all(|h| old.hosts.contains(h)))
+    {
+        out.push("hosts");
+    }
     if !old
         .exclusions
         .iter()

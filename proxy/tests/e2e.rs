@@ -211,7 +211,8 @@ fn plain_http_proxying_goes_through_the_gate() {
         "GET http://127.0.0.1:{echo}/a?b HTTP/1.1\r\nHost: 127.0.0.1:{echo}\r\nProxy-Connection: keep-alive\r\n\r\n"
     )
     .unwrap();
-    let expected = format!("GET /a?b HTTP/1.1\r\nHost: 127.0.0.1:{echo}\r\n\r\n");
+    let expected =
+        format!("GET /a?b HTTP/1.1\r\nHost: 127.0.0.1:{echo}\r\nConnection: close\r\n\r\n");
     let mut got = vec![0u8; expected.len()];
     s.read_exact(&mut got).unwrap();
     assert_eq!(String::from_utf8(got).unwrap(), expected);
@@ -407,4 +408,38 @@ fn watchdog_can_be_turned_off() {
             "HTTP/1.1 502 Bad Gateway"
         );
     }
+}
+
+/// A contract's host list refuses another name on the same address and
+/// port (a virtual host); address literals are judged by address alone.
+#[test]
+fn host_list_refuses_other_virtual_hosts() {
+    let (echo, _) = echo_server();
+    let path = std::env::temp_dir().join(format!("warden-vhost-{}.log", std::process::id()));
+    // Run one contract, return the status of each request and the ledger.
+    let run = |host: &str, asks: &[String]| {
+        let text = format!(
+            "warden-contract 1\nid vhost\ntarget 127.0.0.0/8\ntarget ::1/128\nhost {host}\nport {echo}-{echo}\nwindow 0-100000\ntechnique scan\nrate 100\n"
+        );
+        let _ = std::fs::remove_file(&path);
+        let (proxy, _) = start_proxy(&text, Ledger::open(&path, &text).unwrap());
+        let statuses: Vec<String> = asks.iter().map(|a| connect(proxy, a).0).collect();
+        (statuses, std::fs::read_to_string(&path).unwrap())
+    };
+    let localhost = format!("localhost:{echo}");
+    // Listed: allowed by the gate, in any case and with a trailing dot.
+    // (Windows may resolve localhost to ::1, where nothing listens; the
+    // ledger shows the gate's decision either way.)
+    let (_, ledger) = run(
+        "localhost",
+        &[localhost.clone(), format!("LocalHost.:{echo}")],
+    );
+    assert_eq!(ledger.matches(" allow ").count(), 2, "{ledger}");
+    // Another name listed: localhost resolves to the same in-scope address
+    // and port and is still refused; the address literal is not.
+    let (statuses, ledger) = run("portal.invalid", &[localhost, format!("127.0.0.1:{echo}")]);
+    assert_eq!(statuses[0], "HTTP/1.1 403 Forbidden");
+    assert!(statuses[1].contains("200"), "{statuses:?}");
+    assert_eq!(ledger.matches(" deny:host ").count(), 1);
+    let _ = std::fs::remove_file(&path);
 }

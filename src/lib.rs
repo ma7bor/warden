@@ -14,8 +14,10 @@ pub mod gate;
 pub mod net;
 pub mod text;
 
-pub use contract::{Contract, ContractError, PortRange, Technique, Window};
+pub use contract::{valid_host, Contract, ContractError, PortRange, Technique, Window};
 pub use diff::widenings;
-pub use gate::{decide, shadow, Decision, DenyReason, Gate, Request, ShadowReport};
+pub use gate::{
+    decide, decide_named, shadow, shadow_named, Decision, DenyReason, Gate, Request, ShadowReport,
+};
 pub use net::Cidr;
 pub use text::{parse, render, ParseError};

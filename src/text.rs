@@ -13,6 +13,7 @@
 //! warden-contract 1
 //! id acme-2027-q1
 //! target 10.0.0.0/24
+//! host portal.acme.test
 //! exclude 10.0.0.5/32
 //! port 80-80
 //! port 443-443
@@ -44,6 +45,9 @@ pub fn render(c: &Contract) -> String {
     out.push_str(&format!("id {}\n", c.id));
     for t in &c.targets {
         out.push_str(&format!("target {}/{}\n", t.addr(), t.prefix()));
+    }
+    for h in &c.hosts {
+        out.push_str(&format!("host {h}\n"));
     }
     for e in &c.exclusions {
         out.push_str(&format!("exclude {}/{}\n", e.addr(), e.prefix()));
@@ -78,6 +82,7 @@ pub fn parse(text: &str) -> Result<Contract, ParseError> {
     i += 1;
 
     let targets = repeated(&lines, &mut i, "target", cidr, "target <cidr>")?;
+    let hosts = repeated(&lines, &mut i, "host", host, "host <name>")?;
     let exclusions = repeated(&lines, &mut i, "exclude", cidr, "exclude <cidr>")?;
     let ports = repeated(&lines, &mut i, "port", port_range, "port <first>-<last>")?;
     let windows = repeated(&lines, &mut i, "window", window, "window <start>-<end>")?;
@@ -103,6 +108,7 @@ pub fn parse(text: &str) -> Result<Contract, ParseError> {
     let contract = Contract {
         id: id.to_string(),
         targets,
+        hosts,
         exclusions,
         ports,
         windows,
@@ -165,6 +171,10 @@ fn cidr(s: &str) -> Option<Cidr> {
         return None; // only the canonical spelling, e.g. lower-case compressed IPv6
     }
     Cidr::new(ip, number(prefix)?)
+}
+
+fn host(s: &str) -> Option<String> {
+    crate::contract::valid_host(s).then(|| s.to_string())
 }
 
 fn port_range(s: &str) -> Option<PortRange> {
