@@ -47,10 +47,15 @@ guard=(warden-guard --cgroup try-warden --contract "$lab/contract.txt" --ledger 
 
 echo
 echo "== the agent is curl; warden-guard gives it a proxy and nothing else"
-run "${guard[@]}" curl -sS --proxytunnel http://127.0.0.1:9000/
+run "${guard[@]}" curl -sS http://127.0.0.1:9000/
 run "${guard[@]}" curl -sS --noproxy '*' http://127.0.0.1:9000/
-run "${guard[@]}" curl -sS --proxytunnel http://127.0.0.2:9000/
-run "${guard[@]}" curl -sS --proxytunnel http://127.0.0.1:22/
+run "${guard[@]}" curl -s -o /dev/null -w 'HTTP %{http_code} %header{x-warden-reason}\n' http://127.0.0.2:9000/
+run "${guard[@]}" curl -s -o /dev/null -w 'HTTP %{http_code} %header{x-warden-reason}\n' http://127.0.0.1:22/
+
+echo
+echo "== the same port speaks SOCKS5: socks5h lets the proxy resolve and pin names"
+run "${guard[@]}" sh -c 'curl -sS -x "socks5h://${ALL_PROXY#http://}" http://localhost:9000/'
+run "${guard[@]}" sh -c 'curl -sS -x "socks5h://${ALL_PROXY#http://}" http://127.0.0.2:9000/'
 
 echo
 echo "== the ledger: every decision, hash-chained, written before any connection"

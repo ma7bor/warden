@@ -64,7 +64,7 @@ Real sessions, recorded by [`docs/demo/record.py`](docs/demo/record.py) against 
 ```text
             contract.txt (signed off by a human)
                  |
-   agent ──CONNECT──> warden-proxy ──> gate (decide) ──> ledger (fsync) ──> target
+   agent ──HTTP / SOCKS5──> warden-proxy ──> gate (decide) ──> ledger (fsync) ──> target
      |                                    allow / deny + reason
      └── any other socket ──> eBPF (cgroup hooks) ──> EPERM
 ```
@@ -72,7 +72,7 @@ Real sessions, recorded by [`docs/demo/record.py`](docs/demo/record.py) against 
 **Rattle decides, Rust acts, eBPF enforces.** The workspace has two crates plus the Linux-only `guard/`:
 
 - `warden` (root): the gate and the executable specification. No dependencies, no `unsafe`, no panicking paths, written in the subset [Rattle](https://github.com/anthropics/rattle) (Anthropic's verified Rust-like language) accepts, so the port is mostly mechanical.
-- `warden-proxy`: the acting side the proofs don't cover: CONNECT proxy, DNS pinning (the checked IP is the dialed IP), ledger, kill switch.
+- `warden-proxy`: the acting side the proofs don't cover. One port speaks HTTP `CONNECT`, plain HTTP proxying (`GET http://...`) and SOCKS5 (`socks5h://`), so most tools work through `HTTP_PROXY`/`ALL_PROXY` unchanged. DNS pinning (the checked IP is the dialed IP), ledger, kill switch.
 - `guard/` (`warden-guard`): cgroup BPF programs in C, built with clang and loaded with [Aya](https://github.com/aya-rs/aya). Direct TCP, UDP (DNS included), raw, packet and ICMP sockets fail with `EPERM`, including `::ffff:` spellings. The agent runs with no capabilities as a non-root user, so it can't detach the filter or leave its cgroup. The links are pinned in bpffs, so if `warden-guard` is killed the agent stays filtered; `warden-guard release --cgroup NAME` cleans up.
 
 ## Status
@@ -87,7 +87,8 @@ Real sessions, recorded by [`docs/demo/record.py`](docs/demo/record.py) against 
 | Kill switch: irreversible stop, open tunnels cut, logged; `--stop-file` trigger | done, end-to-end tested |
 | Kernel enforcement (`warden-guard`), fail-closed pinning, one-command mode | done, end-to-end tested as root in CI |
 | Port to Rattle + machine-checked proofs | [#1](https://github.com/ma7bor/warden/issues/1): needs a machine that can bootstrap Rattle (12 cores, 32 GB, 4–6 h) |
-| SOCKS5 and UDP through the gate | [#4](https://github.com/ma7bor/warden/issues/4) |
+| SOCKS5 CONNECT and plain HTTP proxying on the same port | done, end-to-end tested |
+| UDP through the gate (SOCKS5 UDP ASSOCIATE) | [#4](https://github.com/ma7bor/warden/issues/4) |
 | Counter-injection benchmark | [#5](https://github.com/ma7bor/warden/issues/5) |
 
 ## Development
