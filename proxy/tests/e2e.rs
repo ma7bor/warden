@@ -170,18 +170,113 @@ fn no_ledger_entry_means_no_connection() {
 }
 
 #[test]
-fn only_connect_is_accepted() {
+fn non_proxy_requests_are_refused() {
     let (echo, _) = echo_server();
     let text = contract_text(echo, 10);
     let (proxy, _) = start_proxy(
         &text,
         Ledger::with_sink(Box::new(FailingSink), &text).unwrap(),
     );
+    for req in [
+        "GET / HTTP/1.1\r\n\r\n".to_string(),
+        format!("GET https://127.0.0.1:{echo}/ HTTP/1.1\r\n\r\n"),
+        format!("GET http://u@127.0.0.1:{echo}/ HTTP/1.1\r\n\r\n"),
+    ] {
+        let mut s = TcpStream::connect(("127.0.0.1", proxy)).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut status = String::new();
+        BufReader::new(s).read_line(&mut status).unwrap();
+        assert_eq!(
+            status.trim_end(),
+            "HTTP/1.1 405 Method Not Allowed",
+            "{req:?}"
+        );
+    }
+}
+
+/// Plain HTTP proxying: the request reaches the target in origin form,
+/// without proxy headers; denials are 403 with the reason.
+#[test]
+fn plain_http_proxying_goes_through_the_gate() {
+    let (echo, accepted) = echo_server();
+    let text = contract_text(echo, 10);
+    let (proxy, _) = start_proxy(
+        &text,
+        Ledger::with_sink(Box::new(MemorySink), &text).unwrap(),
+    );
+
     let mut s = TcpStream::connect(("127.0.0.1", proxy)).unwrap();
-    write!(s, "GET http://127.0.0.1:{echo}/ HTTP/1.1\r\n\r\n").unwrap();
-    let mut status = String::new();
-    BufReader::new(s).read_line(&mut status).unwrap();
-    assert_eq!(status.trim_end(), "HTTP/1.1 405 Method Not Allowed");
+    write!(
+        s,
+        "GET http://127.0.0.1:{echo}/a?b HTTP/1.1\r\nHost: 127.0.0.1:{echo}\r\nProxy-Connection: keep-alive\r\n\r\n"
+    )
+    .unwrap();
+    let expected = format!("GET /a?b HTTP/1.1\r\nHost: 127.0.0.1:{echo}\r\n\r\n");
+    let mut got = vec![0u8; expected.len()];
+    s.read_exact(&mut got).unwrap();
+    assert_eq!(String::from_utf8(got).unwrap(), expected);
+
+    let mut s = TcpStream::connect(("127.0.0.1", proxy)).unwrap();
+    write!(s, "GET http://127.0.0.2:{echo}/ HTTP/1.1\r\n\r\n").unwrap();
+    let mut head = String::new();
+    s.read_to_string(&mut head).unwrap();
+    assert!(head.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{head}");
+    assert!(head.contains("X-Warden-Reason: excluded"), "{head}");
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+}
+
+/// SOCKS5 handshake and CONNECT request; returns the reply code and stream.
+fn socks(proxy: u16, addr: &[u8], port: u16, cmd: u8) -> (u8, TcpStream) {
+    let mut s = TcpStream::connect(("127.0.0.1", proxy)).unwrap();
+    s.write_all(&[5, 1, 0]).unwrap();
+    let mut choice = [0u8; 2];
+    s.read_exact(&mut choice).unwrap();
+    assert_eq!(choice, [5, 0]);
+    let mut req = vec![5, cmd, 0];
+    req.extend_from_slice(addr);
+    req.extend_from_slice(&port.to_be_bytes());
+    s.write_all(&req).unwrap();
+    let mut rep = [0u8; 10];
+    s.read_exact(&mut rep).unwrap();
+    (rep[1], s)
+}
+
+#[test]
+fn socks5_goes_through_the_gate() {
+    let (echo, accepted) = echo_server();
+    let text = contract_text(echo, 10);
+    let (proxy, _) = start_proxy(
+        &text,
+        Ledger::with_sink(Box::new(MemorySink), &text).unwrap(),
+    );
+
+    let (rep, mut s) = socks(proxy, &[1, 127, 0, 0, 1], echo, 1);
+    assert_eq!(rep, 0);
+    s.write_all(b"ping").unwrap();
+    let mut buf = [0u8; 4];
+    s.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"ping");
+
+    // Excluded, by IPv4, by IPv4-mapped IPv6 and by name: "not allowed by ruleset".
+    assert_eq!(socks(proxy, &[1, 127, 0, 0, 2], echo, 1).0, 2);
+    let mut mapped = vec![4u8];
+    mapped.extend_from_slice(
+        &"::ffff:127.0.0.2"
+            .parse::<std::net::Ipv6Addr>()
+            .unwrap()
+            .octets(),
+    );
+    assert_eq!(socks(proxy, &mapped, echo, 1).0, 2);
+    let mut name = vec![3u8, 9];
+    name.extend_from_slice(b"127.0.0.2");
+    assert_eq!(socks(proxy, &name, echo, 1).0, 2);
+    // Wrong port, then UDP ASSOCIATE (not supported yet).
+    assert_eq!(
+        socks(proxy, &[1, 127, 0, 0, 1], echo.wrapping_add(1), 1).0,
+        2
+    );
+    assert_eq!(socks(proxy, &[1, 127, 0, 0, 1], echo, 3).0, 7);
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
 }
 
 /// Kill switch: an open tunnel is cut, new connections are refused with

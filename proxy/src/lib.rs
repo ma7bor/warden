@@ -1,7 +1,9 @@
 //! WARDEN egress proxy (MVP-2).
 //!
-//! Agents reach targets only through this proxy (HTTP `CONNECT`). For each
-//! connection it:
+//! Agents reach targets only through this proxy. One port speaks three
+//! protocols, told apart by the first bytes: HTTP `CONNECT` tunnels, plain
+//! HTTP proxying (`GET http://host/...`), and SOCKS5 `CONNECT` (so
+//! `ALL_PROXY=socks5h://...` works). For each connection it:
 //!
 //! 1. resolves the host once and keeps that address (DNS pinning);
 //! 2. asks the [`warden::Gate`] about the resolved address, not the name;
@@ -130,15 +132,35 @@ impl Proxy {
 
     fn handle(&self, mut client: TcpStream) -> io::Result<()> {
         client.set_read_timeout(Some(TIMEOUT))?;
-        let head = match read_head(&mut client)? {
-            Some(head) => head,
-            None => return reply(&mut client, "400 Bad Request", None),
+        let mut first = [0u8; 1];
+        if client.peek(&mut first)? == 0 {
+            return Ok(());
+        }
+        let (authority, proto) = if first[0] == SOCKS_VERSION {
+            match socks_request(&mut client)? {
+                Ok(authority) => (authority, Proto::Socks),
+                Err(rep) => return socks_reply(&mut client, rep),
+            }
+        } else {
+            let Some(head) = read_head(&mut client)? else {
+                return reply(&mut client, "400 Bad Request", None);
+            };
+            if let Some(authority) = parse_connect(&head) {
+                (authority.to_string(), Proto::Connect)
+            } else if let Some((authority, rewritten)) = parse_forward(&head) {
+                (authority, Proto::Forward(rewritten))
+            } else {
+                return reply(&mut client, "405 Method Not Allowed", None);
+            }
         };
-        let Some(authority) = parse_connect(&head) else {
-            return reply(&mut client, "405 Method Not Allowed", None);
-        };
-        let Some(target) = resolve(authority) else {
-            return reply(&mut client, "502 Bad Gateway", Some("unresolvable"));
+        let Some(target) = resolve(&authority) else {
+            return refuse(
+                &mut client,
+                &proto,
+                "502 Bad Gateway",
+                SOCKS_UNREACHABLE,
+                "unresolvable",
+            );
         };
         let time = (self.clock)();
         let request = Request {
@@ -157,18 +179,38 @@ impl Proxy {
             verdict: &verdict,
             target,
             technique: self.technique.name(),
-            host: authority,
+            host: &authority,
         });
         if logged.is_err() {
             // T3: no ledger entry, no connection.
-            return reply(&mut client, "503 Service Unavailable", Some("ledger"));
+            return refuse(
+                &mut client,
+                &proto,
+                "503 Service Unavailable",
+                SOCKS_FAILURE,
+                "ledger",
+            );
         }
         if let Decision::Deny(reason) = decision {
-            return reply(&mut client, "403 Forbidden", Some(reason.name()));
+            return refuse(
+                &mut client,
+                &proto,
+                "403 Forbidden",
+                SOCKS_NOT_ALLOWED,
+                reason.name(),
+            );
         }
-        let upstream = match TcpStream::connect_timeout(&target, TIMEOUT) {
+        let mut upstream = match TcpStream::connect_timeout(&target, TIMEOUT) {
             Ok(s) => s,
-            Err(_) => return reply(&mut client, "502 Bad Gateway", Some("dial-failed")),
+            Err(_) => {
+                return refuse(
+                    &mut client,
+                    &proto,
+                    "502 Bad Gateway",
+                    SOCKS_UNREACHABLE,
+                    "dial-failed",
+                )
+            }
         };
         // Register under the tunnels lock and recheck the gate there, so a
         // stop that raced with this dial still cuts it.
@@ -177,7 +219,13 @@ impl Proxy {
             if lock(&self.gate).is_stopped() {
                 drop(tunnels);
                 let _ = upstream.shutdown(Shutdown::Both);
-                return reply(&mut client, "403 Forbidden", Some("stopped"));
+                return refuse(
+                    &mut client,
+                    &proto,
+                    "403 Forbidden",
+                    SOCKS_NOT_ALLOWED,
+                    "stopped",
+                );
             }
             let id = tunnels.next;
             tunnels.next += 1;
@@ -187,12 +235,137 @@ impl Proxy {
             id
         };
         client.set_read_timeout(None)?;
-        let result = client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .and_then(|_| pipe(client, upstream));
+        let ready = match &proto {
+            Proto::Connect => client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n"),
+            Proto::Socks => socks_reply(&mut client, SOCKS_OK),
+            // Later requests on this connection also go to this one checked
+            // target: the pipe can't reach anything else.
+            Proto::Forward(head) => upstream.write_all(head.as_bytes()),
+        };
+        let result = ready.and_then(|_| pipe(client, upstream));
         lock(&self.tunnels).open.remove(&id);
         result
     }
+}
+
+/// How the client asked, which decides how we answer.
+enum Proto {
+    Connect,
+    Socks,
+    /// Plain HTTP proxying; holds the request head rewritten to origin form.
+    Forward(String),
+}
+
+const SOCKS_VERSION: u8 = 5;
+const SOCKS_OK: u8 = 0;
+const SOCKS_FAILURE: u8 = 1;
+const SOCKS_NOT_ALLOWED: u8 = 2;
+const SOCKS_UNREACHABLE: u8 = 4;
+const SOCKS_BAD_COMMAND: u8 = 7;
+const SOCKS_BAD_ADDRESS: u8 = 8;
+
+fn refuse(
+    client: &mut TcpStream,
+    proto: &Proto,
+    status: &str,
+    socks: u8,
+    reason: &str,
+) -> io::Result<()> {
+    match proto {
+        Proto::Socks => socks_reply(client, socks),
+        _ => reply(client, status, Some(reason)),
+    }
+}
+
+fn socks_reply(client: &mut TcpStream, rep: u8) -> io::Result<()> {
+    client.write_all(&[SOCKS_VERSION, rep, 0, 1, 0, 0, 0, 0, 0, 0])
+}
+
+/// SOCKS5 greeting and request (RFC 1928), no authentication, CONNECT only.
+/// Returns `host:port`, or the reply code to refuse with.
+fn socks_request(client: &mut TcpStream) -> io::Result<Result<String, u8>> {
+    let mut hdr = [0u8; 2];
+    client.read_exact(&mut hdr)?;
+    let mut methods = vec![0u8; hdr[1] as usize];
+    client.read_exact(&mut methods)?;
+    if !methods.contains(&0) {
+        client.write_all(&[SOCKS_VERSION, 0xff])?;
+        return Ok(Err(SOCKS_FAILURE));
+    }
+    client.write_all(&[SOCKS_VERSION, 0])?;
+    let mut req = [0u8; 4];
+    client.read_exact(&mut req)?;
+    if req[0] != SOCKS_VERSION {
+        return Ok(Err(SOCKS_FAILURE));
+    }
+    let host = match req[3] {
+        1 => {
+            let mut a = [0u8; 4];
+            client.read_exact(&mut a)?;
+            IpAddr::from(a).to_string()
+        }
+        4 => {
+            let mut a = [0u8; 16];
+            client.read_exact(&mut a)?;
+            format!("[{}]", IpAddr::from(a))
+        }
+        3 => {
+            let mut len = [0u8; 1];
+            client.read_exact(&mut len)?;
+            let mut name = vec![0u8; len[0] as usize];
+            client.read_exact(&mut name)?;
+            match String::from_utf8(name) {
+                Ok(n) if !n.is_empty() && !n.contains([':', '@', '/', ' ']) => n,
+                _ => return Ok(Err(SOCKS_BAD_ADDRESS)),
+            }
+        }
+        _ => return Ok(Err(SOCKS_BAD_ADDRESS)),
+    };
+    let mut port = [0u8; 2];
+    client.read_exact(&mut port)?;
+    // shortcut: UDP ASSOCIATE and BIND are refused; UDP through the gate is issue #4.
+    if req[1] != 1 {
+        return Ok(Err(SOCKS_BAD_COMMAND));
+    }
+    Ok(Ok(format!("{host}:{}", u16::from_be_bytes(port))))
+}
+
+/// `GET http://host[:port]/path HTTP/1.x` → (`host:port`, the head in origin
+/// form with proxy headers removed).
+fn parse_forward(head: &str) -> Option<(String, String)> {
+    let (line, rest) = head.split_once("\r\n")?;
+    let mut parts = line.split(' ');
+    let (method, uri, version) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || !version.starts_with("HTTP/1.") || method == "CONNECT" {
+        return None;
+    }
+    let after = uri.strip_prefix("http://")?;
+    let (authority, path) = match after.find('/') {
+        Some(i) => (&after[..i], &after[i..]),
+        None => (after, "/"),
+    };
+    // No userinfo: `user@host` must not be judged as one host and dialed as another.
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    // `host`, `host:port`, `[v6]` or `[v6]:port`; the default port is 80.
+    let has_port = authority
+        .rsplit_once(':')
+        .is_some_and(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        && (!authority.starts_with('[') || authority.contains("]:"));
+    let authority = if has_port {
+        authority.to_string()
+    } else {
+        format!("{authority}:80")
+    };
+    let headers: String = rest
+        .split_inclusive("\r\n")
+        .filter(|h| {
+            let name = h.split(':').next().unwrap_or("").to_ascii_lowercase();
+            name != "proxy-connection" && name != "proxy-authorization"
+        })
+        .collect();
+    Some((authority, format!("{method} {path} {version}\r\n{headers}")))
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -281,5 +454,49 @@ mod tests {
         );
         assert_eq!(resolve("10.0.0.5"), None);
         assert_eq!(resolve("10.0.0.5:99999"), None);
+    }
+}
+
+#[cfg(test)]
+mod forward_tests {
+    use super::parse_forward;
+
+    #[test]
+    fn forward_targets_and_rewrites() {
+        let f = |line: &str| {
+            parse_forward(&format!(
+                "{line}\r\nHost: x\r\nProxy-Connection: keep-alive\r\n\r\n"
+            ))
+        };
+        let (a, head) = f("GET http://10.0.0.7/x?y HTTP/1.1").unwrap();
+        assert_eq!(a, "10.0.0.7:80");
+        assert_eq!(head, "GET /x?y HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert_eq!(
+            f("POST http://h.test:8080 HTTP/1.0").unwrap().0,
+            "h.test:8080"
+        );
+        assert_eq!(
+            f("POST http://h.test:8080 HTTP/1.0").unwrap().1,
+            "POST / HTTP/1.0\r\nHost: x\r\n\r\n"
+        );
+        assert_eq!(
+            f("GET http://[2001:db8::1]/ HTTP/1.1").unwrap().0,
+            "[2001:db8::1]:80"
+        );
+        assert_eq!(
+            f("GET http://[2001:db8::1]:81/ HTTP/1.1").unwrap().0,
+            "[2001:db8::1]:81"
+        );
+        for bad in [
+            "GET / HTTP/1.1",
+            "GET https://h/ HTTP/1.1",
+            "GET http://u:p@h/ HTTP/1.1",
+            "GET http:/// HTTP/1.1",
+            "CONNECT http://h/ HTTP/1.1",
+            "GET http://h/ HTTP/2",
+            "GET http://h/ x HTTP/1.1",
+        ] {
+            assert!(f(bad).is_none(), "{bad}");
+        }
     }
 }
