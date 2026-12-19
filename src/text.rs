@@ -17,6 +17,7 @@
 //! port 80-80
 //! port 443-443
 //! window 1767225600-1767312000
+//! blackout 1767250000-1767253600
 //! technique scan
 //! rate 10
 //! ```
@@ -53,6 +54,9 @@ pub fn render(c: &Contract) -> String {
     for w in &c.windows {
         out.push_str(&format!("window {}-{}\n", w.start, w.end));
     }
+    for w in &c.blackouts {
+        out.push_str(&format!("blackout {}-{}\n", w.start, w.end));
+    }
     out.push_str(&format!("technique {}\n", c.max_technique.name()));
     out.push_str(&format!("rate {}\n", c.rate_per_sec));
     out
@@ -77,6 +81,7 @@ pub fn parse(text: &str) -> Result<Contract, ParseError> {
     let exclusions = repeated(&lines, &mut i, "exclude", cidr, "exclude <cidr>")?;
     let ports = repeated(&lines, &mut i, "port", port_range, "port <first>-<last>")?;
     let windows = repeated(&lines, &mut i, "window", window, "window <start>-<end>")?;
+    let blackouts = repeated(&lines, &mut i, "blackout", window, "blackout <start>-<end>")?;
 
     let max_technique = value(&lines, i, "technique")
         .and_then(Technique::from_name)
@@ -101,6 +106,7 @@ pub fn parse(text: &str) -> Result<Contract, ParseError> {
         exclusions,
         ports,
         windows,
+        blackouts,
         max_technique,
         rate_per_sec,
     };

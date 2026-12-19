@@ -27,6 +27,7 @@ jobs:
           cp target/release/warden target/release/warden-proxy guard/target/release/warden-guard "$name/"
           cp README.md LICENSE "$name/"
           cp -r examples "$name/"
+          mkdir -p "$name/docs/demo" && cp docs/demo/try.sh "$name/docs/demo/"
           tar czf "$name.tar.gz" "$name"
           sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
       - name: publish

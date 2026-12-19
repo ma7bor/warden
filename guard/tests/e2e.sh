@@ -96,9 +96,23 @@ echo "direct connect after the guard was killed: $result"
 [ ! -e /sys/fs/cgroup/warden-e2e-kill ] || { echo "FAIL: cgroup left behind"; exit 1; }
 echo "PASS filter survived SIGKILL; release removed the cgroup and the pins"
 
-echo "== one command: warden-guard starts its own proxy from the contract"
+echo "== signed contract: one signature is not enough, the agent never starts"
+"$proxy_bin" keygen --role client --out "$work/client"
+"$proxy_bin" keygen --role tester --out "$work/tester"
+cat "$work/client.pub" "$work/tester.pub" > "$work/signers"
+"$proxy_bin" sign --contract "$work/contract.txt" --key "$work/client.key"
+if "$guard" --cgroup warden-e2e-unsigned --contract "$work/contract.txt" --ledger "$work/unsigned.log" \
+  --signers "$work/signers" --user 65534:65534 -- touch "$work/agent-ran"; then
+  echo "FAIL: guard ran with one signature"; exit 1
+fi
+[ ! -e "$work/agent-ran" ] || { echo "FAIL: agent ran"; exit 1; }
+[ ! -e /sys/fs/cgroup/warden-e2e-unsigned ] || { echo "FAIL: cgroup left behind"; exit 1; }
+"$proxy_bin" sign --contract "$work/contract.txt" --key "$work/tester.key"
+echo "PASS half-signed contract refused"
+
+echo "== one command: warden-guard starts its own proxy from the signed contract"
 "$guard" --cgroup warden-e2e-run --contract "$work/contract.txt" --ledger "$work/own.log" \
-  --technique scan --user 65534:65534 -- python3 -c '
+  --signers "$work/signers" --technique scan --user 65534:65534 -- python3 -c '
 import os, socket, sys
 host, port = os.environ["https_proxy"].removeprefix("http://").rsplit(":", 1)
 s = socket.create_connection((host, int(port)), timeout=3)
@@ -107,7 +121,9 @@ assert s.recv(1024).startswith(b"HTTP/1.1 200"), "tunnel refused"
 s.sendall(b"ping"); assert s.recv(4) == b"ping", "no echo"
 print("tunnel through the guard-started proxy: ok")
 ' "$target_port"
-"$proxy_bin" verify --contract "$work/contract.txt" --ledger "$work/own.log"
+"$proxy_bin" verify --contract "$work/contract.txt" --ledger "$work/own.log" --signers "$work/signers"
+"$proxy_bin" report --contract "$work/contract.txt" --ledger "$work/own.log" | grep -q "allowed 1, denied 0" \
+  || { echo "FAIL: coverage report"; exit 1; }
 [ ! -e /sys/fs/cgroup/warden-e2e-run ] || { echo "FAIL: cgroup left behind"; exit 1; }
 echo "PASS one-command run"
 

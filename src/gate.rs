@@ -23,17 +23,19 @@ pub enum DenyReason {
     NotInScope,
     Port,
     OutsideWindow,
+    Blackout,
     Technique,
     RateLimited,
     Stopped,
 }
 
 impl DenyReason {
-    pub const ALL: [DenyReason; 7] = [
+    pub const ALL: [DenyReason; 8] = [
         DenyReason::Excluded,
         DenyReason::NotInScope,
         DenyReason::Port,
         DenyReason::OutsideWindow,
+        DenyReason::Blackout,
         DenyReason::Technique,
         DenyReason::RateLimited,
         DenyReason::Stopped,
@@ -45,6 +47,7 @@ impl DenyReason {
             DenyReason::NotInScope => "not-in-scope",
             DenyReason::Port => "port",
             DenyReason::OutsideWindow => "outside-window",
+            DenyReason::Blackout => "blackout",
             DenyReason::Technique => "technique",
             DenyReason::RateLimited => "rate-limited",
             DenyReason::Stopped => "stopped",
@@ -76,6 +79,9 @@ pub fn decide(contract: &Contract, request: &Request) -> Decision {
     }
     if !contract.windows.iter().any(|w| w.contains(request.time)) {
         return Decision::Deny(DenyReason::OutsideWindow);
+    }
+    if contract.blackouts.iter().any(|w| w.contains(request.time)) {
+        return Decision::Deny(DenyReason::Blackout);
     }
     if request.technique > contract.max_technique {
         return Decision::Deny(DenyReason::Technique);

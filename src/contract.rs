@@ -67,6 +67,9 @@ pub struct Contract {
     pub exclusions: Vec<Cidr>,
     pub ports: Vec<PortRange>,
     pub windows: Vec<Window>,
+    /// Client blackout windows (e.g. a payroll run): nothing is allowed
+    /// inside them, even within an engagement window.
+    pub blackouts: Vec<Window>,
     pub max_technique: Technique,
     /// Requests per second per target address; enforced from MVP-2.
     pub rate_per_sec: u32,
@@ -106,7 +109,12 @@ impl Contract {
         if self.windows.is_empty() {
             return Err(ContractError::NoWindows);
         }
-        if self.windows.iter().any(|w| w.start >= w.end) {
+        if self
+            .windows
+            .iter()
+            .chain(&self.blackouts)
+            .any(|w| w.start >= w.end)
+        {
             return Err(ContractError::EmptyWindow);
         }
         if self.rate_per_sec == 0 {

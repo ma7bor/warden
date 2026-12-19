@@ -12,12 +12,18 @@
 //!
 //! If the ledger write fails, nothing is dialed. MVP-3 adds eBPF rules so
 //! the agent's sandbox can't open sockets to anything but this proxy.
+//!
+//! Target health watchdog: after `pause_after` dials in a row to one address
+//! fail, that address is paused (logged as `pause`) and every later request
+//! to it is denied as `deny:paused` until a human restarts the engagement.
 
 #![forbid(unsafe_code)]
 
 pub mod ledger;
+pub mod report;
+pub mod sign;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
@@ -25,6 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use warden::net::canonical;
 use warden::{Decision, Gate, Request, Technique};
 
 use ledger::{Entry, Ledger};
@@ -47,6 +54,16 @@ struct Tunnels {
     open: HashMap<u64, (TcpStream, TcpStream)>,
 }
 
+/// Consecutive dial failures per address, and the addresses paused for it.
+#[derive(Default)]
+struct Health {
+    fails: HashMap<IpAddr, u32>,
+    paused: BTreeSet<IpAddr>,
+}
+
+/// Default for [`Proxy::pause_after`].
+pub const PAUSE_AFTER: u32 = 3;
+
 #[derive(Clone)]
 pub struct Proxy {
     gate: Arc<Mutex<Gate>>,
@@ -56,6 +73,8 @@ pub struct Proxy {
     technique: Technique,
     clock: Clock,
     tunnels: Arc<Mutex<Tunnels>>,
+    health: Arc<Mutex<Health>>,
+    pause_after: u32,
 }
 
 const MAX_HEAD: usize = 8192;
@@ -72,7 +91,28 @@ impl Proxy {
             technique,
             clock,
             tunnels: Arc::new(Mutex::new(Tunnels::default())),
+            health: Arc::new(Mutex::new(Health::default())),
+            pause_after: PAUSE_AFTER,
         }
+    }
+
+    /// Pause an address after this many consecutive failed dials; 0 turns
+    /// the watchdog off.
+    pub fn pause_after(mut self, n: u32) -> Proxy {
+        self.pause_after = n;
+        self
+    }
+
+    /// Count one dial result; returns true when this failure pauses `ip`.
+    fn record_dial(&self, ip: IpAddr, ok: bool) -> bool {
+        let mut h = lock(&self.health);
+        if ok {
+            h.fails.remove(&ip);
+            return false;
+        }
+        let n = h.fails.entry(ip).or_insert(0);
+        *n += 1;
+        self.pause_after > 0 && *n >= self.pause_after && h.paused.insert(ip)
     }
 
     /// Kill switch. Every new request is denied from now on, the stop is
@@ -169,10 +209,15 @@ impl Proxy {
             time,
             technique: self.technique,
         };
-        let decision = lock(&self.gate).check(&request);
-        let verdict = match decision {
-            Decision::Allow => "allow".to_string(),
-            Decision::Deny(reason) => format!("deny:{}", reason.name()),
+        let ip = canonical(target.ip());
+        let denial = match lock(&self.gate).check(&request) {
+            Decision::Deny(reason) => Some(reason.name()),
+            Decision::Allow if lock(&self.health).paused.contains(&ip) => Some("paused"),
+            Decision::Allow => None,
+        };
+        let verdict = match denial {
+            None => "allow".to_string(),
+            Some(reason) => format!("deny:{reason}"),
         };
         let logged = lock(&self.ledger).append(&Entry {
             time,
@@ -191,16 +236,26 @@ impl Proxy {
                 "ledger",
             );
         }
-        if let Decision::Deny(reason) = decision {
+        if let Some(reason) = denial {
             return refuse(
                 &mut client,
                 &proto,
                 "403 Forbidden",
                 SOCKS_NOT_ALLOWED,
-                reason.name(),
+                reason,
             );
         }
-        let mut upstream = match TcpStream::connect_timeout(&target, TIMEOUT) {
+        let dialed = TcpStream::connect_timeout(&target, TIMEOUT);
+        if self.record_dial(ip, dialed.is_ok()) {
+            let _ = lock(&self.ledger).append(&Entry {
+                time: (self.clock)(),
+                verdict: "pause",
+                target,
+                technique: self.technique.name(),
+                host: &authority,
+            });
+        }
+        let mut upstream = match dialed {
             Ok(s) => s,
             Err(_) => {
                 return refuse(

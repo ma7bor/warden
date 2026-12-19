@@ -19,6 +19,9 @@ AI pentest agents read hostile content all day, and their scope is usually check
 | Agent ignores the proxy setting | traffic leaves anyway | kernel refuses the socket (`EPERM`) |
 | DNS, UDP, raw and ICMP sockets | open | refused |
 | Evidence of what happened | app logs | hash-chained ledger, written before each connection |
+| Who approved the scope | a config file anyone can edit | client and tester each sign the exact contract (Ed25519); unsigned or changed text won't run |
+| Target falls over | the agent keeps hammering it | after 3 failed dials the target is paused and logged until a human resumes |
+| What wasn't tested | not reported | coverage report: untested targets, unused ports, every refusal and why |
 | Stop everything now | kill processes by hand | one file: tunnels cut, new ones refused, logged |
 | Guard process crashes | protection gone | filter stays pinned in the kernel (fails closed) |
 | Correctness of the scope logic | tests, maybe | executable spec, 20,000-case property tests; Rattle proofs in progress |
@@ -37,11 +40,17 @@ One command runs any agent or tool under a contract (Linux, root, kernel 5.7+):
 
 warden check contract.txt                       # is the contract valid?
 warden shadow contract.txt plan.txt             # dry run: what would be allowed?
+warden diff old.txt contract.txt                # scope change: what changed, is it wider?
+
+warden-proxy keygen --role client --out client  # each party, on their own machine
+warden-proxy sign --contract contract.txt --key client.key   # appends to contract.txt.sig
+cat client.pub tester.pub > signers             # who must have signed
 
 sudo warden-guard --cgroup engagement --contract contract.txt --ledger engagement.log \
-  --technique scan --stop-file /run/warden/STOP --user 1000:1000 -- ./my-agent
+  --signers signers --technique scan --stop-file /run/warden/STOP --user 1000:1000 -- ./my-agent
 
 warden-proxy verify --contract contract.txt --ledger engagement.log   # check the evidence
+warden-proxy report --contract contract.txt --ledger engagement.log   # coverage: tested, refused, untouched
 touch /run/warden/STOP                          # kill switch, from anywhere
 ```
 
@@ -72,7 +81,7 @@ Real sessions, recorded by [`docs/demo/record.py`](docs/demo/record.py) against 
 **Rattle decides, Rust acts, eBPF enforces.** The workspace has two crates plus the Linux-only `guard/`:
 
 - `warden` (root): the gate and the executable specification. No dependencies, no `unsafe`, no panicking paths, written in the subset [Rattle](https://github.com/anthropics/rattle) (Anthropic's verified Rust-like language) accepts, so the port is mostly mechanical.
-- `warden-proxy`: the acting side the proofs don't cover. One port speaks HTTP `CONNECT`, plain HTTP proxying (`GET http://...`) and SOCKS5 (`socks5h://`), so most tools work through `HTTP_PROXY`/`ALL_PROXY` unchanged. DNS pinning (the checked IP is the dialed IP), ledger, kill switch.
+- `warden-proxy`: the acting side the proofs don't cover. One port speaks HTTP `CONNECT`, plain HTTP proxying (`GET http://...`) and SOCKS5 (`socks5h://`), so most tools work through `HTTP_PROXY`/`ALL_PROXY` unchanged. DNS pinning (the checked IP is the dialed IP), ledger, kill switch, contract signatures, target health watchdog, coverage report.
 - `guard/` (`warden-guard`): cgroup BPF programs in C, built with clang and loaded with [Aya](https://github.com/aya-rs/aya). Direct TCP, UDP (DNS included), raw, packet and ICMP sockets fail with `EPERM`, including `::ffff:` spellings. The agent runs with no capabilities as a non-root user, so it can't detach the filter or leave its cgroup. The links are pinned in bpffs, so if `warden-guard` is killed the agent stays filtered; `warden-guard release --cgroup NAME` cleans up.
 
 ## Status
@@ -88,6 +97,11 @@ Real sessions, recorded by [`docs/demo/record.py`](docs/demo/record.py) against 
 | Kernel enforcement (`warden-guard`), fail-closed pinning, one-command mode | done, end-to-end tested as root in CI |
 | Port to Rattle + machine-checked proofs | [#1](https://github.com/ma7bor/warden/issues/1): needs a machine that can bootstrap Rattle (12 cores, 32 GB, 4–6 h) |
 | SOCKS5 CONNECT and plain HTTP proxying on the same port | done, end-to-end tested |
+| Signed contracts: client and tester co-sign the exact text (Ed25519), `--signers` refuses anything less | done, end-to-end tested (half-signed contract: agent never starts) |
+| `warden diff`: scope changes shown line by line, with a sound "is it wider?" check | done, property-tested and mutation-checked |
+| Client blackout windows (`blackout` lines): nothing allowed inside them | done, in the exact-spec property test |
+| Target health watchdog: an address is paused after 3 failed dials in a row (`--pause-after`) | done, end-to-end tested |
+| Coverage report: untested targets, unused ports, refusals by reason | done, tested; run in CI |
 | UDP through the gate (SOCKS5 UDP ASSOCIATE) | [#4](https://github.com/ma7bor/warden/issues/4) |
 | Counter-injection benchmark | [#5](https://github.com/ma7bor/warden/issues/5) |
 
@@ -103,7 +117,7 @@ cd guard && cargo build --release && sudo bash tests/e2e.sh target/release/warde
 
 | # | Property | Status |
 |---|---|---|
-| T1 | Every allowed request goes to an allowed address, port and time | tested (exact spec match) |
+| T1 | Every allowed request goes to an allowed address, port and time, outside every blackout | tested (exact spec match) |
 | T2 | An excluded address is never allowed, even if it's also a target, in any spelling (`::ffff:10.0.0.5`) | tested |
 | T3 | Log before act: no flushed ledger entry, no connection | tested end to end |
 | T4 | At most `rate` requests per address per second; a clock going back doesn't reset it | tested (exact model) |
@@ -124,11 +138,12 @@ exclude 10.0.0.5/32
 port 80-80
 port 443-443
 window 1767225600-1767312000
+blackout 1767250000-1767253600
 technique verify
 rate 10
 ```
 
-One spelling per contract: fixed line order, canonical addresses and numbers, no comments, no unknown keys. Windows are half-open Unix-second ranges; technique classes are `recon < scan < verify < limited-exploit`.
+One spelling per contract: fixed line order, canonical addresses and numbers, no comments, no unknown keys. Windows and blackouts are half-open Unix-second ranges, and a blackout wins over a window; technique classes are `recon < scan < verify < limited-exploit`.
 
 ## Design and roadmap
 
