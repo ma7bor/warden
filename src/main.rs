@@ -2,11 +2,11 @@
 //! `warden shadow <contract> <plan>`: dry run a plan; nothing is sent.
 //! `warden diff <old> <new>`: what changed, and whether the new scope is wider.
 //!
-//! A plan has one request per line: `<ip> <port> <unix-time> <technique>`.
+//! A plan has one request per line: `<ip> <port> <unix-time> <technique> [<host name>]`.
 
 use std::process::ExitCode;
 
-use warden::{parse, render, shadow, widenings, Decision, Request, Technique};
+use warden::{parse, render, shadow_named, widenings, Decision, Request, Technique};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -81,23 +81,24 @@ fn run_shadow(contract_path: &str, plan_path: &str) -> Result<(), String> {
     {
         plan.push(request(line).ok_or_else(|| {
             format!(
-                "{plan_path}:{}: expected <ip> <port> <time> <technique>",
+                "{plan_path}:{}: expected <ip> <port> <time> <technique> [<host>]",
                 n + 1
             )
         })?);
     }
-    let report = shadow(&contract, &plan);
-    for (r, d) in plan.iter().zip(&report.decisions) {
+    let report = shadow_named(&contract, &plan);
+    for ((r, name), d) in plan.iter().zip(&report.decisions) {
         let verdict = match d {
             Decision::Allow => "ALLOW".to_string(),
             Decision::Deny(reason) => format!("DENY {}", reason.name()),
         };
         println!(
-            "{verdict:<22} {} {} {} {}",
+            "{verdict:<22} {} {} {} {} {}",
             r.ip,
             r.port,
             r.time,
-            r.technique.name()
+            r.technique.name(),
+            name.as_deref().unwrap_or("-")
         );
     }
     let denied: Vec<String> = report
@@ -114,7 +115,7 @@ fn run_shadow(contract_path: &str, plan_path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn request(line: &str) -> Option<Request> {
+fn request(line: &str) -> Option<(Request, Option<String>)> {
     let mut f = line.split_whitespace();
     let r = Request {
         ip: f.next()?.parse().ok()?,
@@ -122,5 +123,8 @@ fn request(line: &str) -> Option<Request> {
         time: f.next()?.parse().ok()?,
         technique: Technique::from_name(f.next()?)?,
     };
-    f.next().is_none().then_some(r)
+    let name = f
+        .next()
+        .map(|n| n.trim_end_matches('.').to_ascii_lowercase());
+    f.next().is_none().then_some((r, name))
 }

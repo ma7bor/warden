@@ -96,6 +96,32 @@ echo "direct connect after the guard was killed: $result"
 [ ! -e /sys/fs/cgroup/warden-e2e-kill ] || { echo "FAIL: cgroup left behind"; exit 1; }
 echo "PASS filter survived SIGKILL; release removed the cgroup and the pins"
 
+echo "== model endpoint: one extra loopback address, nothing else"
+"$guard" --cgroup warden-e2e-model --proxy "127.0.0.1:$proxy_port" --model "127.0.0.1:$other_port" \
+  --user 65534:65534 -- python3 -c '
+import errno, socket, sys
+def ok(port, host="127.0.0.1", fam=socket.AF_INET):
+    s = socket.socket(fam); s.settimeout(3)
+    try:
+        s.connect((host, port)); return True
+    except OSError as e:
+        if e.errno != errno.EPERM: raise
+        return False
+    finally:
+        s.close()
+model, proxy, target = map(int, sys.argv[1:])
+assert ok(model), "model endpoint refused"
+assert ok(model, "::ffff:127.0.0.1", socket.AF_INET6), "mapped model endpoint refused"
+assert ok(proxy), "proxy refused"
+assert not ok(target), "direct connection to the target allowed"
+print("model endpoint and proxy reachable, target refused")
+' "$other_port" "$proxy_port" "$target_port"
+if "$guard" --cgroup warden-e2e-model2 --proxy "127.0.0.1:$proxy_port" --model 10.0.0.1:80 \
+  --user 65534:65534 -- true 2>/dev/null; then
+  echo "FAIL: non-loopback model endpoint accepted"; exit 1
+fi
+echo "PASS model endpoint"
+
 echo "== signed contract: one signature is not enough, the agent never starts"
 "$proxy_bin" keygen --role client --out "$work/client"
 "$proxy_bin" keygen --role tester --out "$work/tester"

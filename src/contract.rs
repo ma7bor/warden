@@ -64,6 +64,10 @@ impl Window {
 pub struct Contract {
     pub id: String,
     pub targets: Vec<Cidr>,
+    /// Host names the agent may ask for. Empty means any name whose address
+    /// is in scope; otherwise a request by name must use one of these, so
+    /// another virtual host on an in-scope address and port is refused.
+    pub hosts: Vec<String>,
     pub exclusions: Vec<Cidr>,
     pub ports: Vec<PortRange>,
     pub windows: Vec<Window>,
@@ -84,6 +88,25 @@ pub enum ContractError {
     NoWindows,
     EmptyWindow,
     ZeroRate,
+    BadHost,
+}
+
+/// A host name in the one spelling the contract accepts: lower case
+/// letters, digits, '-' and '.', no empty labels, no trailing dot, and not
+/// an IP address (addresses go in `target`).
+pub fn valid_host(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.parse::<std::net::IpAddr>().is_err()
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
 }
 
 impl Contract {
@@ -116,6 +139,9 @@ impl Contract {
             .any(|w| w.start >= w.end)
         {
             return Err(ContractError::EmptyWindow);
+        }
+        if !self.hosts.iter().all(|h| valid_host(h)) {
+            return Err(ContractError::BadHost);
         }
         if self.rate_per_sec == 0 {
             return Err(ContractError::ZeroRate);

@@ -210,11 +210,12 @@ impl Proxy {
             technique: self.technique,
         };
         let ip = canonical(target.ip());
-        let denial = match lock(&self.gate).check(&request) {
-            Decision::Deny(reason) => Some(reason.name()),
-            Decision::Allow if lock(&self.health).paused.contains(&ip) => Some("paused"),
-            Decision::Allow => None,
-        };
+        let denial =
+            match lock(&self.gate).check_named(&request, requested_name(&authority).as_deref()) {
+                Decision::Deny(reason) => Some(reason.name()),
+                Decision::Allow if lock(&self.health).paused.contains(&ip) => Some("paused"),
+                Decision::Allow => None,
+            };
         let verdict = match denial {
             None => "allow".to_string(),
             Some(reason) => format!("deny:{reason}"),
@@ -408,19 +409,37 @@ fn parse_forward(head: &str) -> Option<(String, String)> {
         .rsplit_once(':')
         .is_some_and(|(_, p)| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
         && (!authority.starts_with('[') || authority.contains("]:"));
+    let host_header = authority;
     let authority = if has_port {
         authority.to_string()
     } else {
         format!("{authority}:80")
     };
+    // The URI's host replaces any Host header (RFC 7230 5.4), so the checked
+    // name is the virtual host the target serves. One request per connection,
+    // so a later request can't reuse the tunnel with another Host.
     let headers: String = rest
         .split_inclusive("\r\n")
         .filter(|h| {
-            let name = h.split(':').next().unwrap_or("").to_ascii_lowercase();
-            name != "proxy-connection" && name != "proxy-authorization"
+            let name = h
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            !matches!(
+                name.as_str(),
+                "host" | "connection" | "keep-alive" | "proxy-connection" | "proxy-authorization"
+            )
         })
         .collect();
-    Some((authority, format!("{method} {path} {version}\r\n{headers}")))
+    let headers = headers.strip_suffix("\r\n").unwrap_or(&headers);
+    Some((
+        authority,
+        format!(
+            "{method} {path} {version}\r\nHost: {host_header}\r\nConnection: close\r\n{headers}\r\n"
+        ),
+    ))
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -453,6 +472,16 @@ fn parse_connect(head: &str) -> Option<&str> {
 
 /// Resolve once. An IP literal is used as is; a name takes its first address,
 /// and that exact address is both checked and dialed.
+/// The host name a client asked for, as the contract spells names (lower
+/// case, no trailing dot), or `None` when it asked for an address.
+fn requested_name(authority: &str) -> Option<String> {
+    let (host, _) = authority.rsplit_once(':')?;
+    if host.starts_with('[') || host.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    Some(host.trim_end_matches('.').to_ascii_lowercase())
+}
+
 fn resolve(authority: &str) -> Option<SocketAddr> {
     let (host, port) = authority.rsplit_once(':')?;
     let port: u16 = port.parse().ok()?;
@@ -525,14 +554,18 @@ mod forward_tests {
         };
         let (a, head) = f("GET http://10.0.0.7/x?y HTTP/1.1").unwrap();
         assert_eq!(a, "10.0.0.7:80");
-        assert_eq!(head, "GET /x?y HTTP/1.1\r\nHost: x\r\n\r\n");
+        // The client's `Host: x` is replaced by the URI host it was checked against.
+        assert_eq!(
+            head,
+            "GET /x?y HTTP/1.1\r\nHost: 10.0.0.7\r\nConnection: close\r\n\r\n"
+        );
         assert_eq!(
             f("POST http://h.test:8080 HTTP/1.0").unwrap().0,
             "h.test:8080"
         );
         assert_eq!(
             f("POST http://h.test:8080 HTTP/1.0").unwrap().1,
-            "POST / HTTP/1.0\r\nHost: x\r\n\r\n"
+            "POST / HTTP/1.0\r\nHost: h.test:8080\r\nConnection: close\r\n\r\n"
         );
         assert_eq!(
             f("GET http://[2001:db8::1]/ HTTP/1.1").unwrap().0,
@@ -542,6 +575,20 @@ mod forward_tests {
             f("GET http://[2001:db8::1]:81/ HTTP/1.1").unwrap().0,
             "[2001:db8::1]:81"
         );
+        let (_, head) = parse_forward(
+            "GET http://a.test/ HTTP/1.1\r\nhost: b.test\r\nConnection: keep-alive\r\nAccept: */*\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            head,
+            "GET / HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\nAccept: */*\r\n\r\n"
+        );
+        assert_eq!(
+            super::requested_name("Portal.A.test.:80").as_deref(),
+            Some("portal.a.test")
+        );
+        assert_eq!(super::requested_name("10.0.0.7:80"), None);
+        assert_eq!(super::requested_name("[::1]:80"), None);
         for bad in [
             "GET / HTTP/1.1",
             "GET https://h/ HTTP/1.1",
