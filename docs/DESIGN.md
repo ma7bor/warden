@@ -123,6 +123,7 @@ What we deliberately **don't** rebuild: ARTEX's agent loop, tool catalog, UI, re
 | WARDEN design (this file) | draft v1 |
 | Gate (executable spec), proxy, ledger, kill switch, eBPF guard | done, released as v0.1.0 |
 | Features 12, 13, 14, 18, 28 (signed contracts, scope diff, blackouts, health watchdog, coverage report) | done |
+| Host lists (virtual-host scope) and evaluation on ScopeJudge (eval/scopejudge) | done |
 | Rattle toolchain and proofs | not started: needs a machine that can bootstrap Rattle (issue #1) |
 | UDP through the gate, counter-injection benchmark | issues #4 and #5 |
 

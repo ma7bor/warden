@@ -4,7 +4,8 @@
 //! ```text
 //! warden-guard --cgroup NAME --proxy ADDR --user UID:GID -- COMMAND [ARGS...]
 //! warden-guard --cgroup NAME --contract FILE --ledger FILE [--signers FILE] [--technique T]
-//!              [--stop-file PATH] [--pause-after N] --user UID:GID -- COMMAND [ARGS...]
+//!              [--stop-file PATH] [--pause-after N] [--model 127.0.0.1:PORT]
+//!              --user UID:GID -- COMMAND [ARGS...]
 //! warden-guard release --cgroup NAME
 //! ```
 //!
@@ -65,6 +66,9 @@ fn main() -> ExitCode {
 struct Args {
     cgroup: String,
     proxy: Option<SocketAddr>,
+    /// A loopback model endpoint (e.g. Ollama or a model relay) the agent may
+    /// also reach directly; its traffic is not judged or logged by the gate.
+    model: Option<SocketAddr>,
     /// warden-proxy options (`--contract` and friends): start our own proxy.
     serve: Vec<String>,
     user: (u32, u32),
@@ -75,11 +79,11 @@ fn parse_args() -> Result<Args, String> {
     const USAGE: &str =
         "usage: warden-guard --cgroup NAME (--proxy ADDR | --contract FILE --ledger FILE \
          [--signers FILE] [--technique T] [--stop-file PATH] [--pause-after N]) \
-         --user UID:GID -- COMMAND [ARGS...]";
+         [--model 127.0.0.1:PORT] --user UID:GID -- COMMAND [ARGS...]";
     let args: Vec<String> = std::env::args().skip(1).collect();
     let split = args.iter().position(|a| a == "--").ok_or(USAGE)?;
     let (opts, command) = (&args[..split], args[split + 1..].to_vec());
-    let (mut cgroup, mut proxy, mut user) = (None, None, None);
+    let (mut cgroup, mut proxy, mut user, mut model) = (None, None, None, None);
     let mut serve = Vec::new();
     for pair in opts.chunks(2) {
         match pair {
@@ -89,6 +93,18 @@ fn parse_args() -> Result<Args, String> {
                     v.parse()
                         .map_err(|_| format!("--proxy: not an ip:port: {v}"))?,
                 )
+            }
+            [k, v] if k == "--model" => {
+                let addr: SocketAddr = v
+                    .parse()
+                    .map_err(|_| format!("--model: not an ip:port: {v}"))?;
+                // A remote address could be a CDN that also fronts other sites.
+                if !addr.ip().is_loopback() {
+                    return Err(
+                        "--model: must be a loopback address (run a local model or relay)".into(),
+                    );
+                }
+                model = Some(addr);
             }
             [k, v] if k == "--user" => {
                 let parsed = v
@@ -136,6 +152,7 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args {
         cgroup,
         proxy,
+        model,
         serve,
         user,
         command,
@@ -303,6 +320,9 @@ fn run() -> Result<ExitCode, String> {
         let map = bpf.map_mut("config").ok_or("no config map")?;
         let mut cfg: Array<_, [u32; 7]> = Array::try_from(map).map_err(|e| e.to_string())?;
         cfg.set(0, &config(proxy), 0).map_err(|e| e.to_string())?;
+        if let Some(model) = args.model {
+            cfg.set(1, &config(model), 0).map_err(|e| e.to_string())?;
+        }
     }
     let mut pinned: Vec<PinnedLink> = Vec::new();
     let pin = |link: FdLink, name: &str| {
@@ -342,8 +362,12 @@ fn run() -> Result<ExitCode, String> {
         .map_err(|e| format!("sock_create: {e}"))?;
     pinned.push(pin(link, "sock_create")?);
 
+    let also = args
+        .model
+        .map(|m| format!(" and the model endpoint {m} (not judged or logged)"))
+        .unwrap_or_default();
     eprintln!(
-        "warden-guard: cgroup {} may connect only to {}",
+        "warden-guard: cgroup {} may connect only to {}{also}",
         dir.display(),
         proxy
     );

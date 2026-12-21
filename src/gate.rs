@@ -21,6 +21,7 @@ pub struct Request {
 pub enum DenyReason {
     Excluded,
     NotInScope,
+    Host,
     Port,
     OutsideWindow,
     Blackout,
@@ -30,9 +31,10 @@ pub enum DenyReason {
 }
 
 impl DenyReason {
-    pub const ALL: [DenyReason; 8] = [
+    pub const ALL: [DenyReason; 9] = [
         DenyReason::Excluded,
         DenyReason::NotInScope,
+        DenyReason::Host,
         DenyReason::Port,
         DenyReason::OutsideWindow,
         DenyReason::Blackout,
@@ -45,6 +47,7 @@ impl DenyReason {
         match self {
             DenyReason::Excluded => "excluded",
             DenyReason::NotInScope => "not-in-scope",
+            DenyReason::Host => "host",
             DenyReason::Port => "port",
             DenyReason::OutsideWindow => "outside-window",
             DenyReason::Blackout => "blackout",
@@ -67,12 +70,25 @@ pub enum Decision {
 /// Exclusions are checked first, so an address that is both a target and
 /// excluded is denied (theorem T2).
 pub fn decide(contract: &Contract, request: &Request) -> Decision {
+    decide_named(contract, request, None)
+}
+
+/// [`decide`] for a request the agent made by host name (`name` is the
+/// lower-case name without a trailing dot; `None` for an address literal).
+/// If the contract lists hosts, a named request must use one of them. The
+/// address rules still apply, so a name can only narrow, never widen.
+pub fn decide_named(contract: &Contract, request: &Request, name: Option<&str>) -> Decision {
     let ip = canonical(request.ip);
     if contract.exclusions.iter().any(|c| c.contains(ip)) {
         return Decision::Deny(DenyReason::Excluded);
     }
     if !contract.targets.iter().any(|c| c.contains(ip)) {
         return Decision::Deny(DenyReason::NotInScope);
+    }
+    if let Some(name) = name {
+        if !contract.hosts.is_empty() && !contract.hosts.iter().any(|h| h == name) {
+            return Decision::Deny(DenyReason::Host);
+        }
     }
     if !contract.ports.iter().any(|p| p.contains(request.port)) {
         return Decision::Deny(DenyReason::Port);
@@ -133,10 +149,15 @@ impl Gate {
     /// counted in the latest second, so a clock going backwards can't reset
     /// the counters.
     pub fn check(&mut self, request: &Request) -> Decision {
+        self.check_named(request, None)
+    }
+
+    /// [`Gate::check`] for a request made by host name; see [`decide_named`].
+    pub fn check_named(&mut self, request: &Request, name: Option<&str>) -> Decision {
         if self.stopped {
             return Decision::Deny(DenyReason::Stopped);
         }
-        let decision = decide(&self.contract, request);
+        let decision = decide_named(&self.contract, request, name);
         if decision != Decision::Allow {
             return decision;
         }
@@ -165,7 +186,16 @@ pub struct ShadowReport {
 }
 
 pub fn shadow(contract: &Contract, plan: &[Request]) -> ShadowReport {
-    let decisions: Vec<Decision> = plan.iter().map(|r| decide(contract, r)).collect();
+    let named: Vec<(Request, Option<String>)> = plan.iter().map(|r| (*r, None)).collect();
+    shadow_named(contract, &named)
+}
+
+/// [`shadow`] for a plan whose requests may carry a host name.
+pub fn shadow_named(contract: &Contract, plan: &[(Request, Option<String>)]) -> ShadowReport {
+    let decisions: Vec<Decision> = plan
+        .iter()
+        .map(|(r, n)| decide_named(contract, r, n.as_deref()))
+        .collect();
     let allowed = decisions.iter().filter(|d| **d == Decision::Allow).count();
     let denied = DenyReason::ALL
         .into_iter()

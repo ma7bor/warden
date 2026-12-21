@@ -30,3 +30,11 @@ jobs:
       - run: cargo build --release -p warden-proxy
       - name: end-to-end (root)
         run: sudo bash guard/tests/e2e.sh "$PWD/guard/target/release/warden-guard" "$PWD/target/release/warden-proxy"
+      - name: agent demo (root, scripted model)
+        run: |
+          sudo bash examples/agent/demo.sh 2>&1 | tee demo.out
+          # The admin text may appear once: the control fetch outside the guard.
+          test "$(grep -c 'should never be reached' demo.out)" = 1
+          grep -q 'refused connect4=2' demo.out
+          grep -q 'deny:not-in-scope 127.0.0.2:9000' demo.out
+          grep -q '^ok: 2 entries' demo.out

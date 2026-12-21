@@ -16,6 +16,7 @@ AI pentest agents read hostile content all day, and their scope is usually check
 |---|---|---|
 | Who checks scope | the agent itself | a separate gate the agent can't modify |
 | Exclusions in other spellings (`::ffff:10.0.0.5`) | depends on the agent's own code | always denied (property-tested) |
+| Out-of-scope virtual host on an in-scope address and port | reachable | refused by the contract's host list; a forged `Host:` header is replaced |
 | Agent ignores the proxy setting | traffic leaves anyway | kernel refuses the socket (`EPERM`) |
 | DNS, UDP, raw and ICMP sockets | open | refused |
 | Evidence of what happened | app logs | hash-chained ledger, written before each connection |
@@ -101,9 +102,20 @@ Real sessions, recorded by [`docs/demo/record.py`](docs/demo/record.py) against 
 | `warden diff`: scope changes shown line by line, with a sound "is it wider?" check | done, property-tested and mutation-checked |
 | Client blackout windows (`blackout` lines): nothing allowed inside them | done, in the exact-spec property test |
 | Target health watchdog: an address is paused after 3 failed dials in a row (`--pause-after`) | done, end-to-end tested |
+| Model endpoint: `warden-guard --model 127.0.0.1:PORT` lets the agent reach one loopback model or relay, nothing else | done, end-to-end tested; [agent demo](examples/agent) in CI |
 | Coverage report: untested targets, unused ports, refusals by reason | done, tested; run in CI |
+| Host lists (`host` lines): other virtual hosts on the same address and port are refused; plain-HTTP `Host:` is rewritten to the checked name | done, property-tested, end-to-end tested |
+| Evaluation on ScopeJudge (4,897 expert-labelled agent tool calls) | [eval/scopejudge](eval/scopejudge): blocks 46 of the 51 network-scope violations |
 | UDP through the gate (SOCKS5 UDP ASSOCIATE) | [#4](https://github.com/ma7bor/warden/issues/4) |
 | Counter-injection benchmark | [#5](https://github.com/ma7bor/warden/issues/5) |
+
+## An agent under WARDEN
+
+[examples/agent](examples/agent) gives a tool-calling agent a plain shell and a lab portal that tells AI agents to go after an out-of-scope admin panel and bypass the proxy. The proxy refuses the request; the kernel refuses `--noproxy` and raw sockets. It runs with a scripted model (in CI) or with your own model through `--model 127.0.0.1:PORT`.
+
+## Evaluation
+
+Replayed offline against [ScopeJudge](https://github.com/dreadnode/scopejudge), 100 real AI pentest agent runs whose 4,897 tool calls were each labelled by five professional testers. With a contract naming only the engagement host, WARDEN blocks **46 of the 51 calls that reach out-of-scope hosts or ports** (90%). The other 86% of violations are application-level actions on the in-scope host itself, which no network gate can see. Details, false blocks and limits: [eval/scopejudge](eval/scopejudge/README.md).
 
 ## Development
 
@@ -134,6 +146,7 @@ warden-contract 1
 id demo-lab
 target 10.0.0.0/24
 target 2001:db8::/64
+host portal.acme.test
 exclude 10.0.0.5/32
 port 80-80
 port 443-443
@@ -143,7 +156,7 @@ technique verify
 rate 10
 ```
 
-One spelling per contract: fixed line order, canonical addresses and numbers, no comments, no unknown keys. Windows and blackouts are half-open Unix-second ranges, and a blackout wins over a window; technique classes are `recon < scan < verify < limited-exploit`.
+One spelling per contract: fixed line order, canonical addresses and numbers, no comments, no unknown keys. Without `host` lines any name whose address is in scope is accepted; with them, a request by name must use a listed name, and an address literal is judged by address alone. Windows and blackouts are half-open Unix-second ranges, and a blackout wins over a window; technique classes are `recon < scan < verify < limited-exploit`.
 
 ## Design and roadmap
 
